@@ -32,3 +32,23 @@ cells.json
 node_modules
 opencode.json
 .ci-xdg/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.tmp
+
+# Environment
+.env*
+
+# Logs
+*.log
+
+# opencode run logs written under an unresolved path (.opencode/undefined/)
+.opencode/undefined/
+
+# uf gateway PID file (.uf/gateway.pid)
+gateway.pid
