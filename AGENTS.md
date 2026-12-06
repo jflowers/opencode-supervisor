@@ -56,7 +56,13 @@ opencode plugin "$(pwd)"
   and bump the pin, rather than moving it back into this repo. Keep the
   `checks` in `publish.yml` in step with `ci.yml`.
 - CI (`.github/workflows/ci.yml`) runs the typecheck, both test runners,
-  and the package check on pull requests and pushes to `main`.
+  and the package check on pull requests and pushes to `main`. The Bun
+  run writes `coverage/lcov.info`, and two report-only jobs score it
+  with Gaze over `./src/... ./index.ts`: `gaze report` (pinned Gaze and
+  `reading-stone`, no secret) and Gaze's reusable AI report (needs the
+  `OPENCODE_CONFIG_CONTENT` secret, skips without it). Neither sets
+  thresholds. Bump the Gaze and reading-stone pins in both jobs
+  together.
 - No lint step is configured; match existing code style.
 
 ## Project Structure

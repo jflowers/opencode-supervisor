@@ -5,6 +5,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- CI reports code risk with Gaze. The Bun test run now writes lcov
+  coverage, and two report-only jobs score `src/` and `index.ts`
+  with Gaze and the `reading-stone` TypeScript analyzer: CRAP
+  (complexity against line coverage) and GazeCRAP (complexity
+  against what the tests assert). The report lands in the run
+  summary; the AI report runs where the opencode secret is set. No
+  threshold fails the build (FR-117..FR-119).
+
 ## [2.16.2] - 2026-11-25
 
 ### Fixed
