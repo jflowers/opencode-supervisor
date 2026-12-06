@@ -52,18 +52,27 @@ jobs:
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     env:
       # Bump GAZE_VERSION with the reusable workflow's SHA and gaze-version
       # below, and READING_STONE_VERSION with the setup input below.
       GAZE_VERSION: v2.7.1
       READING_STONE_VERSION: 0.3.0
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24.x"
+      # The two gaze jobs cannot share env, so the pins repeat in the
+      # gaze-ai-report job; fail here when a bump missed one of them.
+      - name: Check the pins agree
+        run: |
+          grep -q "gaze-version: ${GAZE_VERSION}\$" .github/workflows/ci.yml || { echo "::error::gaze-ai-report gaze-version is not ${GAZE_VERSION}"; exit 1; }
+          grep -q "reusable_gaze_ai_report.yml@[0-9a-f]\{40\} # ${GAZE_VERSION}\$" .github/workflows/ci.yml || { echo "::error::gaze-ai-report SHA comment is not ${GAZE_VERSION}"; exit 1; }
+          grep -q "setup: npm install -g reading-stone@${READING_STONE_VERSION}\$" .github/workflows/ci.yml || { echo "::error::gaze-ai-report reading-stone is not ${READING_STONE_VERSION}"; exit 1; }
       - name: Download coverage
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -85,6 +94,16 @@ jobs:
         run: |
           gaze report ./src/... ./index.ts --analyzer gaze-analyzer-typescript --format=markdown > gaze-report.md
           cat gaze-report.md >> "$GITHUB_STEP_SUMMARY"
+      # A present lcov file can still be unread (an analyzer without lcov
+      # support reads nothing and reports 0%): fail rather than publish
+      # CRAP scores computed at zero coverage.
+      - name: Check the report read the coverage
+        run: |
+          if grep -qE '^\| Average line coverage \| 0(\.0)?% \|$' gaze-report.md; then
+            echo "::error::gaze report shows 0% line coverage: the analyzer did not read coverage/lcov.info"
+            exit 1
+          fi
+          grep -qE '^\| Average line coverage \| [0-9.]+% \|$' gaze-report.md || { echo "::error::gaze report has no average line coverage row"; exit 1; }
       - name: Upload the report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
