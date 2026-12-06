@@ -28,8 +28,11 @@ gaze-analyzer-typescript` on every pull request and push to
 `main`, after the test job, over the downloaded `coverage`
 artifact. Gaze and reading-stone MUST be installed at pinned
 versions (Gaze v2.7.1 or later, reading-stone 0.3.0 or later). The
-job MUST fail when `coverage/lcov.info` is missing or empty, so the
-report never shows zero coverage silently. It MUST write the
+job MUST fail when `coverage/lcov.info` is missing or empty, or
+when the report's average line coverage is 0% or absent, so the
+report never shows zero coverage silently. It MUST fail when the
+Gaze or reading-stone pins of the two Gaze jobs disagree, and its
+actions MUST be pinned by commit SHA. It MUST write the
 markdown report to the job summary and upload it as an artifact.
 It MUST NOT set thresholds and MUST NOT need a secret.
 
@@ -45,6 +48,12 @@ It MUST NOT set thresholds and MUST NOT need a secret.
 - **GIVEN** the `coverage` artifact has no `coverage/lcov.info`
 - **WHEN** the Gaze report job runs
 - **THEN** the job fails naming the missing file
+
+#### Scenario: coverage present but unread
+
+- **GIVEN** the analyzer reads no coverage from `coverage/lcov.info`
+- **WHEN** the report shows 0% average line coverage
+- **THEN** the job fails instead of publishing the scores
 
 ### Requirement: FR-119 Gaze AI report
 
