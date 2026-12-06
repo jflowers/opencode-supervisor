@@ -52,3 +52,6 @@ Thumbs.db
 
 # uf gateway PID file (.uf/gateway.pid)
 gateway.pid
+
+# Test coverage (bun test --coverage)
+coverage/
