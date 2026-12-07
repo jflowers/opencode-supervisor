@@ -17,7 +17,7 @@
 
 - [x] 3.1 local: `bun test --coverage --coverage-reporter=lcov`, then `gaze report ./src/... ./index.ts` with reading-stone 0.3.0
 - [x] 3.2 typecheck, `bun test`, `npm run test:node`, `npm run verify:package`
-- [ ] 3.3 the pull request's own CI runs all three jobs green
+- [x] 3.3 the pull request's own CI runs all three jobs green
 
 ## 4. Docs
 
