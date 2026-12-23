@@ -11,6 +11,17 @@ permission:
     "gh issue list*": "allow"
     "gh issue view*": "allow"
     "gh issue create*": "ask"
+    # Terminal catch-all denies, placed last so they win over every
+    # allow on any prefix: each shell metacharacter is a chaining,
+    # redirection, or substitution vector (gh repo view > file,
+    # gh issue view | sh, gh issue list; cmd, $(cmd), `cmd`).
+    "*>*": "deny"
+    "*<*": "deny"
+    "*|*": "deny"
+    "*;*": "deny"
+    "*&*": "deny"
+    "*$(*": "deny"
+    "*`*": "deny"
 ---
 <!-- scaffolded by uf vdev -->
 
@@ -156,7 +167,7 @@ Classify files as user-facing or internal based on path patterns:
 #### 4. Content Portability
 
 All filed issue titles and bodies MUST use language
-appropriate to the target repository's language and
+that matches the target repository's language and
 project type. Read README.md or AGENTS.md to determine
 the project type. MUST NOT reference tools or concepts
 specific to a different repository type (e.g.,
