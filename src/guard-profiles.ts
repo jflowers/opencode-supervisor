@@ -315,10 +315,53 @@ export const applyGuardLock = <T extends GuardToggles>(
   return { config, warnings };
 };
 
-type NonGlobalTier = GuardToggles & {
+/** Per-session caps on timed-out trace waits that let the call through (FR-067, FR-070). */
+export const LOCKED_CAP_KEYS = ['maxTimeoutFailOpens', 'maxCoveredTimeoutFailOpens'] as const;
+
+type FailOpenCap = (typeof LOCKED_CAP_KEYS)[number];
+
+/** What the engineer's global file fixes while the lock is on (FR-120, FR-121). */
+export interface LockBaseline extends Record<FailOpenCap, number> {
+  /** The auditor model the global file pins; undefined leaves it to the other tiers. */
+  auditorModel: string | undefined;
+}
+
+/**
+ * The baseline other tiers are held to, or null when the global file
+ * does not set the lock. A cap the global file leaves out is held to
+ * its default.
+ */
+export const lockBaseline = (
+  global: ({ lockGuards?: boolean; auditorModel?: string } & Partial<Record<FailOpenCap, number>>) | undefined,
+  defaults: Record<FailOpenCap, number>
+): LockBaseline | null =>
+  global?.lockGuards === true
+    ? {
+        maxTimeoutFailOpens: global.maxTimeoutFailOpens ?? defaults.maxTimeoutFailOpens,
+        maxCoveredTimeoutFailOpens: global.maxCoveredTimeoutFailOpens ?? defaults.maxCoveredTimeoutFailOpens,
+        auditorModel: global.auditorModel,
+      }
+    : null;
+
+/** Whether the lock ignores a cap from another tier: only a raised one weakens the guard (FR-120). */
+export const lockRejectsCap = (baseline: LockBaseline | null, key: FailOpenCap, value: number | undefined): boolean =>
+  baseline !== null && value !== undefined && value > baseline[key];
+
+/**
+ * Whether the lock ignores a strip mode from another tier (FR-120).
+ * `strict` drops prose that names a file, so the verified trace stays
+ * empty, and an empty trace never blocks (FR-011).
+ */
+export const lockRejectsStripMode = (baseline: LockBaseline | null, value: string | undefined): boolean =>
+  baseline !== null && value === 'strict';
+
+type NonGlobalTier = GuardToggles & Partial<Record<FailOpenCap, number>> & {
   profiles?: unknown;
   lockGuards?: unknown;
   mode?: unknown;
+  stripMode?: string;
+  auditorModel?: string;
+  auditorVariant?: string;
   externalAccess?: { enabled?: boolean; readPolicy?: string };
 };
 
@@ -329,15 +372,17 @@ type NonGlobalTier = GuardToggles & {
  * removed with a warning, and the guard lock then removes
  * guard-disabling `false` values — and a `mode: "repair-only"` that
  * would unregister the guards entirely, and `externalAccess` values
- * that would disable or relax the external-access gate (FR-088).
- * Returns a copy; the input is
- * not mutated.
+ * that would disable or relax the external-access gate (FR-088),
+ * raised fail-open caps and `stripMode: "strict"` (FR-120), and an
+ * auditor that would replace a pinned one (FR-121). `baseline` is null
+ * when the lock is off. Returns a copy; the input is not mutated.
  */
 export const sanitizeNonGlobalTier = <T extends NonGlobalTier>(
   tier: T,
   tierName: string,
-  locked: boolean
+  baseline: LockBaseline | null
 ): { config: T; warnings: string[] } => {
+  const locked = baseline !== null;
   const config = { ...tier };
   const warnings: string[] = [];
   if (config.profiles !== undefined) {
@@ -366,6 +411,23 @@ export const sanitizeNonGlobalTier = <T extends NonGlobalTier>(
       warnings.push(`${tierName} sets externalAccess.readPolicy: "allow"; ignored because the global config sets lockGuards: true`);
     }
     config.externalAccess = externalAccess;
+  }
+  for (const key of LOCKED_CAP_KEYS) {
+    if (lockRejectsCap(baseline, key, config[key])) {
+      warnings.push(`${tierName} sets ${key}: ${config[key]}; ignored because the global config sets lockGuards: true`);
+      delete config[key];
+    }
+  }
+  if (lockRejectsStripMode(baseline, config.stripMode)) {
+    delete config.stripMode;
+    warnings.push(`${tierName} sets stripMode: "strict"; ignored because the global config sets lockGuards: true`);
+  }
+  if (baseline?.auditorModel !== undefined) {
+    for (const key of ['auditorModel', 'auditorVariant'] as const) {
+      if (config[key] === undefined) continue;
+      delete config[key];
+      warnings.push(`${tierName} sets ${key}; ignored because the global config sets lockGuards: true and auditorModel`);
+    }
   }
   const lock = applyGuardLock(config, tierName, locked);
   return { config: lock.config, warnings: [...warnings, ...lock.warnings] };

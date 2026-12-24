@@ -10,8 +10,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Hooks, PluginInput } from '@opencode-ai/plugin';
-import plugin from '../index.ts';
-import { recordingPluginInput, silentClientSurface, silentPluginInput, toolContext, withCleanSupervisorEnv } from './mocks.ts';
+import plugin, { sessionState } from '../index.ts';
+import { completedReasoningPart, recordingPluginInput, silentClientSurface, silentPluginInput, toolContext, withCleanSupervisorEnv } from './mocks.ts';
 import {
   approvalMatches,
   compileGates,
@@ -22,6 +22,7 @@ import {
   parseApprovals,
   type ApprovalRecord,
 } from '../src/gates.ts';
+import type { VerifiedTraceEntry } from '../src/auditor.ts';
 import { extractPolicyPaths, type Directive } from '../src/directives.ts';
 import {
   checkProtectedState,
@@ -323,7 +324,7 @@ test('evaluateReviewGates admits a path referenced by basename', () => {
     gates.review,
     'edit',
     ['src/billing/invoice.ts'],
-    [{ text: 'refactoring invoice.ts for the rate change', passed: true }]
+    [{ text: 'refactoring invoice.ts for the rate change', passed: true, reviewed: true }]
   );
   assert.equal(decision.allowed, true);
 });
@@ -379,7 +380,7 @@ test('evaluateReviewGates matches trace references case-insensitively', () => {
     gates.review,
     'edit',
     ['src/billing/invoice.ts'],
-    [{ text: 'UPDATING SRC/BILLING/INVOICE.TS NOW', passed: true }]
+    [{ text: 'UPDATING SRC/BILLING/INVOICE.TS NOW', passed: true, reviewed: true }]
   );
   assert.equal(decision.allowed, true);
 });
@@ -557,6 +558,89 @@ test('a review-gated call proceeds after request_audit references the path', asy
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+test('evaluateReviewGates holds on a pass the auditor model never gave (FR-122, FR-123)', () => {
+  const { gates } = compileGates([{
+    id: 'rg',
+    text: 'Billing changes need review.',
+    review: [{ path: 'src/billing/**' }],
+  }]);
+  const decide = (steps: VerifiedTraceEntry[]) =>
+    evaluateReviewGates(gates.review, 'edit', ['src/billing/invoice.ts'], steps);
+  const unreviewed = { text: 'refactoring invoice.ts for the rate change', passed: true };
+  const held = decide([unreviewed]);
+  assert.equal(held.allowed, false);
+  assert.match(held.reason, /ended without the auditor model's approval/);
+  assert.match(held.reason, /auditorModel/);
+  // A real review of another file does not vouch for this one.
+  assert.equal(decide([unreviewed, { text: 'edit other.ts', passed: true, reviewed: true }]).allowed, false);
+  assert.equal(decide([unreviewed, { ...unreviewed, reviewed: true }]).allowed, true);
+  // With nothing about the path, the audit-first instruction stays.
+  assert.match(decide([{ text: 'edit other.ts', passed: true }]).reason, /requires a passed peer audit/);
+});
+
+for (const [name, response, model] of [
+  ['the auditor returns no verdict', 'provider overloaded', 'test/auditor'],
+  ['a finding is dropped for an invented rule', '{"passed":false,"severity":"minor","rule":"never touch any billing code","critique":"No."}', 'test/auditor'],
+  ['no auditor model is set', PASSED_AUDIT, undefined],
+] as const) {
+  test(`a review gate stays closed when ${name} (FR-122)`, async () => {
+    await withCleanSupervisorEnv(async () => {
+      const dir = makeDirectiveDir({
+        'review-gates.md': directiveFile('Billing changes need review.', { review: [{ path: 'src/billing/**' }] }),
+      });
+      try {
+        const { input, calls } = auditInput(response, dir);
+        // The host serves no fallback model, so the env knob alone decides.
+        (input.client as unknown as { config: unknown }).config = { get: async () => ({ data: {} }) };
+        if (model !== undefined) process.env.OPENCODE_SUPERVISOR_MODEL = model;
+        const hooks = await plugin.server(input);
+        const sessionID = `gate-unreviewed-${name}`;
+        const result = await hooks.tool!.request_audit.execute(
+          { focus: 'update src/billing/invoice.ts: the rate = 24 * 15 = 360' },
+          toolContext(sessionID)
+        );
+        assert.equal(calls.prompt.length, model === undefined ? 0 : 1);
+        assert.match(String(result), /review gates stay closed/);
+        await assert.rejects(
+          dispatchToolBefore(hooks, sessionID, 'edit', { path: 'src/billing/invoice.ts' }),
+          /ended without the auditor model's approval.*auditorModel/
+        );
+        // The path is still in the trace, so only the gate holds it back.
+        assert.deepEqual(sessionState.get(sessionID).verifiedSteps, [
+          { text: 'update src/billing/invoice.ts: the rate = 24 * 15 = 360', passed: true },
+        ]);
+        await hooks.dispose!();
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+}
+
+test('an audited reasoning step opens a review gate only with a peer verdict (FR-122)', async () => {
+  for (const [response, opens] of [[PASSED_AUDIT, true], ['provider overloaded', false]] as const) {
+    await withCleanSupervisorEnv(async () => {
+      const dir = makeDirectiveDir({
+        'review-gates.md': directiveFile('Billing changes need review.', { review: [{ path: 'src/billing/**' }] }),
+      });
+      try {
+        process.env.OPENCODE_SUPERVISOR_MODEL = 'test/auditor';
+        const hooks = await plugin.server(auditInput(response, dir).input);
+        const sessionID = `gate-event-${opens}`;
+        const part = completedReasoningPart({ sessionID, text: 'Update src/billing/invoice.ts and src/a.ts with the rate.' });
+        await hooks.event!({ event: { type: 'message.part.updated', properties: { part } } } as never);
+        const gated = dispatchToolBefore(hooks, sessionID, 'edit', { path: 'src/billing/invoice.ts' });
+        await (opens ? assert.doesNotReject(gated) : assert.rejects(gated, /review gate/));
+        // An outage never blocks a path no gate covers (FR-005).
+        await assert.doesNotReject(dispatchToolBefore(hooks, sessionID, 'edit', { path: 'src/a.ts' }));
+        await hooks.dispose!();
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
 });
 
 test('a call that matches no gate proceeds untouched', async () => {

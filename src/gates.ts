@@ -288,14 +288,15 @@ export function evaluateApproveGate(
 /**
  * Evaluate the review gates for a tool call (FR-047). Every
  * extracted policy path touched by a review glob must be
- * referenced by a passed step in the verified trace (full
+ * referenced by a step the auditor model passed (FR-122; full
  * path or basename, case-insensitive — the same reference
  * semantics as the FR-011 trace check). An empty trace
  * blocks: the gate is explicit engineer policy, and the
  * request_audit tool gives the agent a constructive path to
  * populate the trace. Entries carrying `passed: false`
- * (FR-063 no-evict recording) do not release a gate: only
- * a step the audit passed counts as verified reasoning.
+ * (FR-063 no-evict recording) do not release a gate, and
+ * neither do passes no model gave: a failed-open audit, no
+ * auditor model, or a dropped finding.
  */
 export function evaluateReviewGates(
   gates: CompiledReviewGate[],
@@ -303,30 +304,33 @@ export function evaluateReviewGates(
   argPaths: string[],
   verifiedSteps: VerifiedTraceEntry[]
 ): GateDecision {
-  let combinedSteps: string | null = null;
+  let reviewed: string | null = null;
   for (const gate of gates) {
     for (const argPath of argPaths) {
       const base =
         argPath.split('/').pop()?.toLowerCase() || argPath.toLowerCase();
       const touched = gate.regex.test(argPath) || gate.regex.test(base);
       if (!touched) continue;
-      if (combinedSteps === null) {
-        combinedSteps = verifiedSteps
-          .filter((entry) => entry.passed)
-          .map((entry) => entry.text)
-          .join(' ')
-          .toLowerCase();
-      }
-      const referenced =
-        combinedSteps.includes(base) ||
-        combinedSteps.includes(argPath.toLowerCase());
-      if (!referenced) {
-        return {
-          allowed: false,
-          reason: `Tool '${toolName}' held by engineer directive '${gate.directiveId}' review gate: path '${argPath}' (glob '${gate.pathGlob}') requires a passed peer audit before it can be touched. Reason about the path in verified steps and pass the audit (the request_audit tool can audit a stated focus immediately), then retry.`
-        };
-      }
+      const references = (text: string): boolean =>
+        text.includes(base) || text.includes(argPath.toLowerCase());
+      reviewed ??= joinSteps(verifiedSteps.filter((entry) => entry.reviewed === true));
+      if (references(reviewed)) continue;
+      const held = `Tool '${toolName}' held by engineer directive '${gate.directiveId}' review gate: path '${argPath}' (glob '${gate.pathGlob}')`;
+      // FR-123: the agent did reason about the path, so "pass an audit"
+      // alone would send it round in circles.
+      const unreviewed = joinSteps(verifiedSteps.filter((entry) => entry.passed && entry.reviewed !== true));
+      return {
+        allowed: false,
+        reason: references(unreviewed)
+          ? `${held} was audited, but the audit ended without the auditor model's approval: the auditor failed, no auditor model is set, or its finding was discarded. Retry with the request_audit tool. If that doesn't open the gate, ask the engineer to check the supervisor's auditorModel setting.`
+          : `${held} requires a passed peer audit before it can be touched. Reason about the path in verified steps and pass the audit (the request_audit tool can audit a stated focus immediately), then retry.`
+      };
     }
   }
   return { allowed: true, reason: '' };
+}
+
+/** Joins trace entries into one lowercase search text. */
+function joinSteps(entries: VerifiedTraceEntry[]): string {
+  return entries.map((entry) => entry.text).join(' ').toLowerCase();
 }

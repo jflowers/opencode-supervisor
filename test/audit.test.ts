@@ -1480,7 +1480,7 @@ test('event hook audits a completed reasoning part exactly once and records the 
 
     // FR-006: the passed step lands in the verified trace.
     assert.deepEqual(sessionState.get('audit-session-once').verifiedSteps, [
-      { text: 'the rate = 24 * 15 = 360', passed: true },
+      { text: 'the rate = 24 * 15 = 360', passed: true, reviewed: true },
     ]);
   });
 });
@@ -1751,7 +1751,7 @@ test('a claim backed by a later line of an earlier tool output and by the call\'
     assert.ok(second.includes('1. debug_conclude: [debug-harness] Concluded'));
     assert.equal(calls.promptAsync.length, 0);
     assert.deepEqual(sessionState.get(sessionID).critiqueLog, []);
-    assert.deepEqual(sessionState.get(sessionID).verifiedSteps, [{ text: CONCLUDE_STEP, passed: true }]);
+    assert.deepEqual(sessionState.get(sessionID).verifiedSteps, [{ text: CONCLUDE_STEP, passed: true, reviewed: true }]);
   });
 });
 
@@ -1869,7 +1869,7 @@ test('event hook records only passed steps in the verified trace', async () => {
     assert.equal(calls.create.length, 2);
     assert.equal(calls.prompt.length, 2);
     assert.deepEqual(sessionState.get('audit-session-trace').verifiedSteps, [
-      { text: 'total = 2 + 3 = 5', passed: true },
+      { text: 'total = 2 + 3 = 5', passed: true, reviewed: true },
     ]);
 
     // Task 3.3 wiring: the failed verdict's critique is steered to the
@@ -1903,7 +1903,7 @@ test('event hook strips narrative before the audit and the trace', async () => {
 
     // ...and the trace entry is the stripped text, not the raw part.
     assert.deepEqual(sessionState.get('audit-session-strip').verifiedSteps, [
-      { text: 'the throughput = 120 / 4 = 30 requests per second', passed: true },
+      { text: 'the throughput = 120 / 4 = 30 requests per second', passed: true, reviewed: true },
     ]);
   });
 });
@@ -1923,7 +1923,7 @@ test('event hook still dedupes duplicate publications with the live audit path',
     assert.equal(calls.prompt.length, 1);
     const state = sessionState.get('audit-session-dedupe');
     assert.equal(state.seenParts.size, 1);
-    assert.deepEqual(state.verifiedSteps, [{ text: 'x = 3 + 4 = 7', passed: true }]);
+    assert.deepEqual(state.verifiedSteps, [{ text: 'x = 3 + 4 = 7', passed: true, reviewed: true }]);
   });
 });
 
@@ -3025,7 +3025,7 @@ test('tool guard consumes the live verified trace populated by the event hook', 
     );
     assert.equal(calls.create.length, 1); // the audit really ran
     assert.deepEqual(sessionState.get(sessionID).verifiedSteps, [
-      { text: 'the edit targets `src/a.ts` to export the helper', passed: true },
+      { text: 'the edit targets `src/a.ts` to export the helper', passed: true, reviewed: true },
     ]);
 
     // A tool call referencing the traced path proceeds (FR-010)...
@@ -3301,7 +3301,7 @@ test("hooks ignore the plugin's own auditor side sessions (self-suppression)", a
     await auditRun;
     assert.equal(calls.create.length, 1);
     assert.equal(calls.delete.length, 1);
-    assert.deepEqual(sessionState.peek(supervisedID)?.verifiedSteps, [{ text: 'the rate = 24 * 15 = 360', passed: true }]);
+    assert.deepEqual(sessionState.peek(supervisedID)?.verifiedSteps, [{ text: 'the rate = 24 * 15 = 360', passed: true, reviewed: true }]);
   });
 });
 
@@ -3395,7 +3395,7 @@ test('tool.execute.before waits for an in-flight audit and allows once the step 
     const state = sessionState.get(sessionID);
     assert.deepEqual(state.verifiedSteps, [
       { text: 'Edit src/a.ts to export the helper.', passed: true },
-      { text: 'record the outcome in notes.md.', passed: true },
+      { text: 'record the outcome in notes.md.', passed: true, reviewed: true },
     ]);
     assert.equal(state.pendingAudits.size, 0); // deregistered in the finally
     assert.equal(state.timeoutFailOpens, 0);
@@ -3880,7 +3880,7 @@ test('the corrective instruction loop closes end to end: block, prose re-stateme
     assert.equal(calls.create.length, 1); // the re-statement really was audited
     assert.deepEqual(sessionState.get(sessionID).verifiedSteps, [
       { text: 'Edit src/a.ts to export the helper.', passed: true },
-      { text: 'update notes.md with the session summary.', passed: true },
+      { text: 'update notes.md with the session summary.', passed: true, reviewed: true },
     ]);
 
     // The retried call passes: the prose mention reached the trace.

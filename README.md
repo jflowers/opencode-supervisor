@@ -324,8 +324,8 @@ but evicted says so in the reason rather than blaming absent
 reasoning (FR-070). Passing calls, the empty-trace allow, and reward-hacking or
 directive blocks never charge the wait — their causes are not trace
 races. `approve` gates hold matching calls for engineer
-approval; `review` gates hold calls until a passed peer audit
-references the path (Section 6). An empty trace or rule set never
+approval; `review` gates hold calls until a step naming the path
+passes the auditor model's review (Section 6). An empty trace or rule set never
 blocks, and the plugin's own console tools are exempt from the
 trace check — derived from the registered tool map, so
 `request_audit` stays reachable and a future console tool is
@@ -822,7 +822,11 @@ directive is advisory text plus optional machine rules:
   trace references the touched path (`path`, glob). The peer auditor
   is the reviewer — a passed audit referencing the path is the
   sign-off, and `request_audit` can produce one immediately. Review
-  gates block on an empty trace.
+  gates block on an empty trace. Only the auditor model's own passing
+  verdict counts (FR-122): when the auditor fails, no auditor model is
+  set, or a finding is dropped, the step still passes for the trace
+  check but the gate stays closed, and the block says so. Without an
+  auditor model, a `review` rule always blocks.
 - **`repair` rules** add matching tools (`tool`, name or glob,
   case-insensitive) to the tool-arg repair scope (Section 4.5) — the
   escape hatch for MCP and plugin tools outside the builtin default.
@@ -979,7 +983,7 @@ when unset, the side-session prompt omits it.
 | `argRepair.tools` | *(config file/options only)* | builtin tool ids | Tools in the repair scope; `"*"` covers everything including MCP and plugin tools. |
 | `argRepair.maxPerSession` | *(config file/options only)* | `8` | Per-session bound on repair-model attempts; deterministic repairs are unbounded. |
 | `argRepair.timeoutMs` | *(config file/options only)* | `15000` | Timeout on the repair side session. |
-| `lockGuards` | *(global config file only)* | `false` | When `true`, `blockRewardHacking: false`, `requireStepReferenceInTools: false`, `mode: "repair-only"`, `externalAccess.enabled: false`, and `externalAccess.readPolicy: "allow"` from the project config file, plugin options, or the environment are ignored with a warning, so a committed project config or per-directory env file cannot turn the guards off or unregister them. Fails closed (Section 7.2). |
+| `lockGuards` | *(global config file only)* | `false` | When `true`, `blockRewardHacking: false`, `requireStepReferenceInTools: false`, `mode: "repair-only"`, `externalAccess.enabled: false`, and `externalAccess.readPolicy: "allow"` from the project config file, plugin options, or the environment are ignored with a warning, as are raised fail-open caps, `stripMode: "strict"`, and a replacement for an `auditorModel` set in this file, so a committed project config or per-directory env file cannot turn the guards off or unregister them. Fails closed (Section 7.2). |
 | `externalAccess.enabled` | `OPENCODE_SUPERVISOR_EXTERNAL_ACCESS` | `false` | Gate tool calls outside the project root on engineer grants (Section 4.6). `request_access` registers only when this resolves `true` at plugin load. |
 | `externalAccess.readPolicy` | `OPENCODE_SUPERVISOR_EXTERNAL_ACCESS_READ_POLICY` | `allow` | `allow` lets external reads pass; `gate` requires a grant for them too (a `read` grant suffices). |
 | `textToolCall.enabled` | `OPENCODE_SUPERVISOR_TEXT_TOOL_CALL` | `true` | Correct turns that end with a tool call written as text (Section 4.7). |
@@ -1096,7 +1100,19 @@ the task. The global config file holds the grants:
   `..._REQUIRE_STEP_REFERENCE_IN_TOOLS=false`, `OPENCODE_SUPERVISOR_MODE=repair-only`,
   `OPENCODE_SUPERVISOR_EXTERNAL_ACCESS=false`, `..._EXTERNAL_ACCESS_READ_POLICY=allow`),
   because per-directory env tools (mise.toml `[env]`, `.envrc`) let a
-  repository set environment variables. A global file rejected for
+  repository set environment variables. The lock also ignores, from the
+  same places, values that weaken the guards without turning them off
+  (FR-120, FR-121):
+  - `maxTimeoutFailOpens` or `maxCoveredTimeoutFailOpens` above the
+    global file's value (or the default, if it sets none). Lower values
+    still apply.
+  - `stripMode: "strict"`, which can leave the verified trace empty, and
+    an empty trace never blocks.
+  - `auditorModel` and `auditorVariant`, when the global file sets
+    `auditorModel`. If it doesn't, a project can still choose the
+    auditor, so set it there to keep your own.
+
+  A global file rejected for
   another key still keeps the lock. If `XDG_CONFIG_HOME` points away
   from `~/.config/opencode/supervisor/config.json` and that file sets
   the lock, the home-directory file is used. To unlock, edit the global

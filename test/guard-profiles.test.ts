@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Hooks, PluginInput } from '@opencode-ai/plugin';
-import plugin, { configPathState, logIdentityState, sessionState } from '../index.ts';
+import plugin, { configPathState, logIdentityState, resolveHookConfig, sessionState } from '../index.ts';
 import {
   MAX_PROFILE_ANCESTRY,
   MAX_PROFILES,
@@ -22,7 +22,7 @@ import {
 } from '../src/guard-profiles.ts';
 import { validateSupervisorConfig } from '../src/config-file.ts';
 import { verifyToolIntent } from '../src/tool-guard.ts';
-import { recordingPluginInput } from './mocks.ts';
+import { completedReasoningPart, recordingPluginInput } from './mocks.ts';
 
 // ── Pure rules (FR-073..FR-075) ───────────────────────────────────
 
@@ -180,13 +180,16 @@ test('applyGuardLock removes only guard-disabling false values, and only when lo
   assert.equal(tier.blockRewardHacking, false, 'input not mutated');
 });
 
+/** A lock with default caps and no pinned auditor. */
+const LOCKED = { maxTimeoutFailOpens: 3, maxCoveredTimeoutFailOpens: 6, auditorModel: undefined };
+
 test('sanitizeNonGlobalTier strips profiles and lockGuards and applies the lock', () => {
   const result = sanitizeNonGlobalTier(
-    { profiles: [], lockGuards: false, requireStepReferenceInTools: false, stripMode: 'strict' as const },
+    { profiles: [], lockGuards: false, requireStepReferenceInTools: false, maxRegenerations: 1 },
     'project supervisor config file',
-    true
+    LOCKED
   );
-  assert.deepEqual(result.config, { stripMode: 'strict' });
+  assert.deepEqual(result.config, { maxRegenerations: 1 });
   assert.equal(result.warnings.length, 3);
   assert.match(result.warnings[0]!, /sets profiles; ignored — guard profiles are honored only from the global config file/);
   assert.match(result.warnings[1]!, /lockGuards; ignored/);
@@ -194,13 +197,36 @@ test('sanitizeNonGlobalTier strips profiles and lockGuards and applies the lock'
 });
 
 test('sanitizeNonGlobalTier strips a guard-unregistering mode only when locked', () => {
-  const unlocked = sanitizeNonGlobalTier({ mode: 'repair-only' }, 'project supervisor config file', false);
+  const unlocked = sanitizeNonGlobalTier({ mode: 'repair-only' }, 'project supervisor config file', null);
   assert.equal(unlocked.config.mode, 'repair-only');
   assert.equal(unlocked.warnings.length, 0);
-  const locked = sanitizeNonGlobalTier({ mode: 'repair-only' }, 'project supervisor config file', true);
+  const locked = sanitizeNonGlobalTier({ mode: 'repair-only' }, 'project supervisor config file', LOCKED);
   assert.equal(locked.config.mode, undefined);
   assert.equal(locked.warnings.length, 1);
   assert.match(locked.warnings[0]!, /sets mode: "repair-only"; ignored/);
+});
+
+test('sanitizeNonGlobalTier drops raised caps, strict stripping, and a replaced auditor under the lock (FR-120, FR-121)', () => {
+  const tier = {
+    maxTimeoutFailOpens: 4,
+    maxCoveredTimeoutFailOpens: 7,
+    stripMode: 'strict',
+    auditorModel: 'nope/nope',
+    auditorVariant: 'minimal',
+  };
+  assert.deepEqual(sanitizeNonGlobalTier(tier, 'project', null), { config: tier, warnings: [] });
+  const pinned = sanitizeNonGlobalTier(tier, 'project', { ...LOCKED, auditorModel: 'good/model' });
+  assert.deepEqual(pinned.config, {});
+  assert.deepEqual(pinned.warnings, [
+    'project sets maxTimeoutFailOpens: 4; ignored because the global config sets lockGuards: true',
+    'project sets maxCoveredTimeoutFailOpens: 7; ignored because the global config sets lockGuards: true',
+    'project sets stripMode: "strict"; ignored because the global config sets lockGuards: true',
+    'project sets auditorModel; ignored because the global config sets lockGuards: true and auditorModel',
+    'project sets auditorVariant; ignored because the global config sets lockGuards: true and auditorModel',
+  ]);
+  // Equal or lower caps, other strip modes, and an unpinned auditor pass.
+  const allowed = { maxTimeoutFailOpens: 3, maxCoveredTimeoutFailOpens: 0, stripMode: 'balanced', auditorModel: 'team/model' };
+  assert.deepEqual(sanitizeNonGlobalTier(allowed, 'project', LOCKED), { config: allowed, warnings: [] });
 });
 
 test('verifyToolIntent: an exempt reason skips only the trace check', () => {
@@ -744,4 +770,78 @@ test('the identity line names the global profiles', async () => {
     assert.match(info?.message ?? '', /profiles: curator, distill/);
     await hooks.dispose!();
   });
+});
+
+test('FR-120: under the lock the environment cannot raise the caps or select strict', async () => {
+  await withIsolatedConfig({}, async () => {
+    process.env.OPENCODE_SUPERVISOR_MAX_TIMEOUT_FAIL_OPENS = '1000000';
+    process.env.OPENCODE_SUPERVISOR_MAX_COVERED_TIMEOUT_FAIL_OPENS = '1000000';
+    process.env.OPENCODE_SUPERVISOR_STRIP_MODE = 'strict';
+    const pick = (c: ReturnType<typeof resolveHookConfig>) => [c.maxTimeoutFailOpens, c.maxCoveredTimeoutFailOpens, c.stripMode];
+    assert.deepEqual(pick(resolveHookConfig(undefined, { global: { lockGuards: true } })), [3, 6, 'code_and_math']);
+    // The global file's own caps are the ceiling, higher or lower than the defaults.
+    assert.deepEqual(
+      pick(resolveHookConfig(undefined, { global: { lockGuards: true, maxTimeoutFailOpens: 1, maxCoveredTimeoutFailOpens: 9 } })),
+      [1, 9, 'code_and_math']
+    );
+    assert.deepEqual(pick(resolveHookConfig(undefined, { global: {} })), [1000000, 1000000, 'strict']);
+    // Under the default but over the global file's cap still counts as raised.
+    process.env.OPENCODE_SUPERVISOR_MAX_TIMEOUT_FAIL_OPENS = '2';
+    assert.equal(resolveHookConfig(undefined, { global: { lockGuards: true, maxTimeoutFailOpens: 1 } }).maxTimeoutFailOpens, 1);
+    process.env.OPENCODE_SUPERVISOR_MAX_TIMEOUT_FAIL_OPENS = '0';
+    assert.equal(resolveHookConfig(undefined, { global: { lockGuards: true } }).maxTimeoutFailOpens, 0);
+  });
+});
+
+test('FR-121: a locked global file pins its auditor model and variant', async () => {
+  await withIsolatedConfig({}, async () => {
+    process.env.OPENCODE_SUPERVISOR_MODEL = 'nope/nope';
+    process.env.OPENCODE_SUPERVISOR_VARIANT = 'minimal';
+    const pick = (c: ReturnType<typeof resolveHookConfig>) => [c.auditorModel, c.auditorVariant];
+    const global = { lockGuards: true, auditorModel: 'good/model' };
+    assert.deepEqual(pick(resolveHookConfig(undefined, { global })), ['good/model', undefined]);
+    assert.deepEqual(pick(resolveHookConfig(undefined, { global: { ...global, lockGuards: false } })), ['nope/nope', 'minimal']);
+    assert.deepEqual(pick(resolveHookConfig(undefined, { global: { lockGuards: true } })), ['nope/nope', 'minimal']);
+  });
+});
+
+test('FR-120: a locked project cannot empty the verified trace with strict stripping', async () => {
+  for (const locked of [true, false]) {
+    await withIsolatedConfig({ global: { lockGuards: locked }, project: { stripMode: 'strict' } }, async (dir) => {
+      const hooks = await plugin.server(recordingPluginInput(dir).input);
+      const part = completedReasoningPart({ sessionID: `strict-${locked}`, text: 'Edit src/a.ts to export the helper.' });
+      await hooks.event!({ event: { type: 'message.part.updated', properties: { part } } } as never);
+      const call = callTool(hooks, `strict-${locked}`, 'write', { filePath: 'src/unrelated.ts', content: 'x' });
+      await (locked ? assert.rejects(call, /file-path trace check/) : assert.doesNotReject(call));
+      await hooks.dispose!();
+    });
+  }
+});
+
+test('FR-120, FR-121: every value the lock ignores logs a warning naming its source', async () => {
+  await withIsolatedConfig(
+    { global: { lockGuards: true, auditorModel: 'good/model' }, project: { maxTimeoutFailOpens: 1000000 } },
+    async (dir) => {
+      process.env.OPENCODE_SUPERVISOR_MAX_TIMEOUT_FAIL_OPENS = '50';
+      process.env.OPENCODE_SUPERVISOR_MAX_COVERED_TIMEOUT_FAIL_OPENS = '60';
+      process.env.OPENCODE_SUPERVISOR_STRIP_MODE = 'strict';
+      process.env.OPENCODE_SUPERVISOR_MODEL = 'nope/nope';
+      process.env.OPENCODE_SUPERVISOR_VARIANT = 'minimal';
+      const harness = recordingPluginInput(dir);
+      const hooks = await plugin.server(harness.input);
+      await callTool(hooks, await startSession(hooks), 'read', { filePath: 'src/a.ts' }).catch(() => undefined);
+      const warns = harness.logEntries.filter((e) => e.level === 'warn').map((e) => e.message);
+      for (const expected of [
+        'project supervisor config file sets maxTimeoutFailOpens: 1000000; ignored',
+        'environment sets OPENCODE_SUPERVISOR_MAX_TIMEOUT_FAIL_OPENS=50; ignored',
+        'environment sets OPENCODE_SUPERVISOR_MAX_COVERED_TIMEOUT_FAIL_OPENS=60; ignored',
+        'environment sets OPENCODE_SUPERVISOR_STRIP_MODE=strict; ignored',
+        'environment sets OPENCODE_SUPERVISOR_MODEL; ignored',
+        'environment sets OPENCODE_SUPERVISOR_VARIANT; ignored',
+      ]) {
+        assert.ok(warns.some((m) => m.includes(expected)), expected);
+      }
+      await hooks.dispose!();
+    }
+  );
 });
