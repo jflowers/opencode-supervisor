@@ -66,6 +66,6 @@ Considered and not done:
   `index.ts`.
 - Tests: `test/guard-profiles.test.ts`, `test/gates.test.ts`,
   `test/audit.test.ts`, `test/console.test.ts`,
-  `test/config-file.test.ts`.
-- Docs: README 4.2, 5, 6, 7 and 7.2, CHANGELOG. The standalone skill has
+  `test/external-access.test.ts`.
+- Docs: README 4.2, 6, 7 and 7.2, CHANGELOG. The standalone skill has
   no guard or gates, so it is unaffected.

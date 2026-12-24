@@ -15,6 +15,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   summary; the AI report runs where the opencode secret is set. No
   threshold fails the build (FR-117..FR-119).
 
+### Changed
+
+- **Review gates need a real review.** A `review` rule now opens only
+  when the auditor model itself passed a step naming the path. Before,
+  the gate also opened when the auditor failed, when no auditor model
+  was set, or when a finding was dropped, so an auditor outage removed
+  the gate. If you use `review` rules without an auditor model, they now
+  always block: set `auditorModel`, or remove the rule. The block reason
+  and the `request_audit` result say when an audit didn't count
+  (FR-122, FR-123).
+
+### Fixed
+
+- `lockGuards: true` now covers settings that weaken a guard without
+  turning it off. A project config, plugin options, or the environment
+  can no longer raise `maxTimeoutFailOpens` or
+  `maxCoveredTimeoutFailOpens`, or select `stripMode: "strict"`, which
+  could leave the trace check with nothing to check against (FR-120).
+  They can't replace an `auditorModel` your global file sets, either
+  (FR-121). Each ignored value logs a warning.
+
 ## [2.16.2] - 2026-11-25
 
 ### Fixed

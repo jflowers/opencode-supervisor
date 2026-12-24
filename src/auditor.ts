@@ -77,6 +77,25 @@ export interface PeerAuditOutcome {
 export interface VerifiedTraceEntry {
   text: string;
   passed: boolean;
+  /**
+   * Set only when the auditor model itself passed the step (FR-122).
+   * Absent on every other pass, so a consumer that needs a real review
+   * fails closed.
+   */
+  reviewed?: true;
+}
+
+/**
+ * Builds the trace entry for an audited step (FR-063, FR-122). An audit
+ * that failed open, had no auditor model, or dropped its finding also
+ * reports `passed`, but nobody approved the step: only a passing peer
+ * verdict marks it reviewed.
+ */
+export function traceEntry(text: string, outcome: PeerAuditOutcome): VerifiedTraceEntry {
+  // `source` is 'peer' only on a verdict the model returned; every other
+  // pass leaves it unset.
+  const reviewed = outcome.passed && outcome.source === 'peer';
+  return reviewed ? { text, passed: true, reviewed: true } : { text, passed: outcome.passed };
 }
 
 /**

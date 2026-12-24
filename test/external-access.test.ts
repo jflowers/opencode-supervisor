@@ -420,6 +420,9 @@ test('resolveHookConfig resolves externalAccess through the tiers and defaults t
   });
 });
 
+/** A lock with default caps and no pinned auditor. */
+const LOCKED = { maxTimeoutFailOpens: 3, maxCoveredTimeoutFailOpens: 6, auditorModel: undefined };
+
 test('under lockGuards no tier above the global file can disable the gate or relax the read policy', async () => {
   await withCleanAccessEnv(async () => {
     process.env.OPENCODE_SUPERVISOR_EXTERNAL_ACCESS = 'false';
@@ -429,12 +432,12 @@ test('under lockGuards no tier above the global file can disable the gate or rel
       { global: { lockGuards: true, externalAccess: { enabled: true, readPolicy: 'gate' } } }
     );
     assert.deepEqual(resolved.externalAccess, { enabled: true, readPolicy: 'gate' });
-    const sanitized = sanitizeNonGlobalTier({ externalAccess: { enabled: false, readPolicy: 'allow' } }, 'project file', true);
+    const sanitized = sanitizeNonGlobalTier({ externalAccess: { enabled: false, readPolicy: 'allow' } }, 'project file', LOCKED);
     assert.deepEqual(sanitized.config.externalAccess, {});
     assert.equal(sanitized.warnings.length, 2);
-    const tightening = sanitizeNonGlobalTier({ externalAccess: { enabled: true, readPolicy: 'gate' } }, 'project file', true);
+    const tightening = sanitizeNonGlobalTier({ externalAccess: { enabled: true, readPolicy: 'gate' } }, 'project file', LOCKED);
     assert.deepEqual(tightening.config.externalAccess, { enabled: true, readPolicy: 'gate' });
-    assert.deepEqual(sanitizeNonGlobalTier({ externalAccess: { enabled: false } }, 'p', false).config.externalAccess, {
+    assert.deepEqual(sanitizeNonGlobalTier({ externalAccess: { enabled: false } }, 'p', null).config.externalAccess, {
       enabled: false,
     });
   });

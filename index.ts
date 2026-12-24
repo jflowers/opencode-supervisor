@@ -53,6 +53,7 @@ import {
   renderSessionProgress,
   resolveAuditorConfig,
   runPeerAudit,
+  traceEntry,
   type AuditConfig,
   type AuditSeverity,
   type InvokeModel,
@@ -145,6 +146,10 @@ import {
   type TurnMessage,
 } from './src/text-tool-call.ts';
 import {
+  LOCKED_CAP_KEYS,
+  lockBaseline,
+  lockRejectsCap,
+  lockRejectsStripMode,
   MAX_PROFILE_ANCESTRY,
   normalizeCommand,
   sanitizeNonGlobalTier,
@@ -195,6 +200,8 @@ const ENV_MAX_ON_DEMAND_AUDITS = 'OPENCODE_SUPERVISOR_MAX_ON_DEMAND_AUDITS';
 const ENV_MAX_TIMEOUT_FAIL_OPENS = 'OPENCODE_SUPERVISOR_MAX_TIMEOUT_FAIL_OPENS';
 const ENV_MAX_COVERED_TIMEOUT_FAIL_OPENS = 'OPENCODE_SUPERVISOR_MAX_COVERED_TIMEOUT_FAIL_OPENS';
 const ENV_MODE = 'OPENCODE_SUPERVISOR_MODE';
+const ENV_AUDITOR_MODEL = 'OPENCODE_SUPERVISOR_MODEL';
+const ENV_AUDITOR_VARIANT = 'OPENCODE_SUPERVISOR_VARIANT';
 const ENV_REPAIR_MODEL = 'OPENCODE_SUPERVISOR_REPAIR_MODEL';
 const ENV_EXTERNAL_ACCESS = 'OPENCODE_SUPERVISOR_EXTERNAL_ACCESS';
 const ENV_EXTERNAL_ACCESS_READ_POLICY = 'OPENCODE_SUPERVISOR_EXTERNAL_ACCESS_READ_POLICY';
@@ -405,7 +412,8 @@ export function resolveHookConfig(
   // global file may turn a guard off — session overrides and the
   // environment included, since per-directory env tools (mise.toml
   // `[env]`, .envrc) let a repository set environment variables.
-  const locked = sources.global?.lockGuards === true;
+  const baseline = lockBaseline(sources.global, pluginConfig);
+  const locked = baseline !== null;
   const guardOn = (value: boolean | undefined): boolean | undefined => (locked && value === false ? undefined : value);
   const fullMode = (value: SupervisorMode | undefined): SupervisorMode | undefined =>
     locked && value === 'repair-only' ? undefined : value;
@@ -414,35 +422,47 @@ export function resolveHookConfig(
   // disable it nor relax `readPolicy` to 'allow'.
   const strictPolicy = (value: ReadPolicy | undefined): ReadPolicy | undefined =>
     locked && value === 'allow' ? undefined : value;
+  // FR-120: a raised fail-open cap or `strict` stripping weakens the
+  // trace check as surely as turning it off.
+  const lockedCap = (key: (typeof LOCKED_CAP_KEYS)[number], value: number | undefined): number | undefined =>
+    lockRejectsCap(baseline, key, value) ? undefined : value;
+  const lockedStripMode = (value: HookConfig['stripMode'] | undefined): HookConfig['stripMode'] | undefined =>
+    lockRejectsStripMode(baseline, value) ? undefined : value;
+  // FR-121: a global file that locks and names an auditor pins it.
+  const auditorPinned = baseline?.auditorModel !== undefined;
   const memoOverrides = memoLimitOverrides(overrides.memoLimits);
   const repairOverrides = argRepairOverrides(overrides.argRepair);
   const accessOverrides = objectOverrides(overrides.externalAccess);
   const textCallOverrides = objectOverrides(overrides.textToolCall);
   const base = resolveAuditorConfig(pluginConfig, session);
-  const auditorModel = tiered(
-    base.auditorModel,
-    sources.project?.auditorModel,
-    sources.options?.auditorModel,
-    sources.global?.auditorModel,
-    sources.derivedModel
-  );
+  const auditorModel = auditorPinned
+    ? sources.global?.auditorModel
+    : tiered(
+        base.auditorModel,
+        sources.project?.auditorModel,
+        sources.options?.auditorModel,
+        sources.global?.auditorModel,
+        sources.derivedModel
+      );
   return {
     ...base,
     auditorModel,
-    auditorVariant: tiered(
-      base.auditorVariant,
-      sources.project?.auditorVariant,
-      sources.options?.auditorVariant,
-      sources.global?.auditorVariant
-    ),
+    auditorVariant: auditorPinned
+      ? sources.global?.auditorVariant
+      : tiered(
+          base.auditorVariant,
+          sources.project?.auditorVariant,
+          sources.options?.auditorVariant,
+          sources.global?.auditorVariant
+        ),
     maxRegenerations:
       pickNumber(overrides.maxRegenerations) ??
       envNumber(ENV_MAX_REGENERATIONS) ??
       tiered(sources.project?.maxRegenerations, sources.options?.maxRegenerations, sources.global?.maxRegenerations) ??
       base.maxRegenerations,
     stripMode:
-      pickStripMode(overrides.stripMode) ??
-      pickStripMode(envText(ENV_STRIP_MODE)) ??
+      lockedStripMode(pickStripMode(overrides.stripMode)) ??
+      lockedStripMode(pickStripMode(envText(ENV_STRIP_MODE))) ??
       tiered(sources.project?.stripMode, sources.options?.stripMode, sources.global?.stripMode) ??
       base.stripMode,
     blockRewardHacking:
@@ -487,13 +507,13 @@ export function resolveHookConfig(
       tiered(sources.project?.maxOnDemandAudits, sources.options?.maxOnDemandAudits, sources.global?.maxOnDemandAudits) ??
       pluginConfig.maxOnDemandAudits,
     maxTimeoutFailOpens:
-      pickNumber(overrides.maxTimeoutFailOpens) ??
-      envNumber(ENV_MAX_TIMEOUT_FAIL_OPENS) ??
+      lockedCap('maxTimeoutFailOpens', pickNumber(overrides.maxTimeoutFailOpens)) ??
+      lockedCap('maxTimeoutFailOpens', envNumber(ENV_MAX_TIMEOUT_FAIL_OPENS)) ??
       tiered(sources.project?.maxTimeoutFailOpens, sources.options?.maxTimeoutFailOpens, sources.global?.maxTimeoutFailOpens) ??
       pluginConfig.maxTimeoutFailOpens,
     maxCoveredTimeoutFailOpens:
-      pickNumber(overrides.maxCoveredTimeoutFailOpens) ??
-      envNumber(ENV_MAX_COVERED_TIMEOUT_FAIL_OPENS) ??
+      lockedCap('maxCoveredTimeoutFailOpens', pickNumber(overrides.maxCoveredTimeoutFailOpens)) ??
+      lockedCap('maxCoveredTimeoutFailOpens', envNumber(ENV_MAX_COVERED_TIMEOUT_FAIL_OPENS)) ??
       tiered(sources.project?.maxCoveredTimeoutFailOpens, sources.options?.maxCoveredTimeoutFailOpens, sources.global?.maxCoveredTimeoutFailOpens) ??
       pluginConfig.maxCoveredTimeoutFailOpens,
     mode:
@@ -2050,11 +2070,12 @@ const server = async (input: PluginInput, options?: PluginOptions): Promise<Hook
   // keys (with a warning), and under the lock they also lose
   // guard-disabling `false` values and `mode: "repair-only"`. Dropped
   // global profiles warn without rejecting the global file.
-  const guardsLocked = globalFile.config.lockGuards === true;
+  const baseline = lockBaseline(globalFile.config, pluginConfig);
+  const guardsLocked = baseline !== null;
   bootstrapWarnings.push(...(globalFile.warnings ?? []).map((w) => `global supervisor config: ${w}`));
-  const projectTier = sanitizeNonGlobalTier(projectFile.config, 'project supervisor config file', guardsLocked);
+  const projectTier = sanitizeNonGlobalTier(projectFile.config, 'project supervisor config file', baseline);
   projectFile.config = projectTier.config;
-  const optionsTier = sanitizeNonGlobalTier(optionsParsed.config, 'plugin options supervisor config', guardsLocked);
+  const optionsTier = sanitizeNonGlobalTier(optionsParsed.config, 'plugin options supervisor config', baseline);
   bootstrapWarnings.push(...projectTier.warnings, ...optionsTier.warnings);
   const optionsConfig = optionsTier.config;
   if (guardsLocked) {
@@ -2073,6 +2094,27 @@ const server = async (input: PluginInput, options?: PluginOptions): Promise<Hook
       bootstrapWarnings.push(
         `environment sets ${ENV_EXTERNAL_ACCESS_READ_POLICY}=allow; ignored because the global config sets lockGuards: true`
       );
+    }
+  }
+  if (baseline !== null) {
+    for (const [key, name] of [
+      ['maxTimeoutFailOpens', ENV_MAX_TIMEOUT_FAIL_OPENS],
+      ['maxCoveredTimeoutFailOpens', ENV_MAX_COVERED_TIMEOUT_FAIL_OPENS],
+    ] as const) {
+      const value = envNumber(name);
+      if (lockRejectsCap(baseline, key, value)) {
+        bootstrapWarnings.push(`environment sets ${name}=${value}; ignored because the global config sets lockGuards: true`);
+      }
+    }
+    if (lockRejectsStripMode(baseline, pickStripMode(envText(ENV_STRIP_MODE)))) {
+      bootstrapWarnings.push(`environment sets ${ENV_STRIP_MODE}=strict; ignored because the global config sets lockGuards: true`);
+    }
+    if (baseline.auditorModel !== undefined) {
+      for (const name of [ENV_AUDITOR_MODEL, ENV_AUDITOR_VARIANT]) {
+        if (envText(name) !== undefined) {
+          bootstrapWarnings.push(`environment sets ${name}; ignored because the global config sets lockGuards: true and auditorModel`);
+        }
+      }
     }
   }
   const profiles = globalFile.config.profiles;
@@ -3128,7 +3170,7 @@ const server = async (input: PluginInput, options?: PluginOptions): Promise<Hook
           // (`outcomeRecordsStep`); fail-open outcomes pass (FR-005), so a
           // degraded auditor never fences the session's tools.
           if (outcomeRecordsStep(outcome)) {
-            state.verifiedSteps.push({ text: stepText, passed: outcome.passed });
+            state.verifiedSteps.push(traceEntry(stepText, outcome));
             if (outcome.error !== undefined) {
               logger.warn(`peer audit failed open; step recorded as passed: ${outcome.error}`);
             }
@@ -3921,15 +3963,15 @@ const server = async (input: PluginInput, options?: PluginOptions): Promise<Hook
               // no-evict recording (FR-063), a solicited audit's failure
               // means the agent's claim itself did not verify, so there
               // is no file reasoning to ledger.
-              state.verifiedSteps.push({ text: stripped, passed: true });
+              state.verifiedSteps.push(traceEntry(stripped, outcome));
               // Review round 5: surface the assurance level so a passed
               // on-demand audit never overclaims LLM review.
               if (outcome.error !== undefined) {
                 logger.warn(`on-demand audit failed open; focus recorded as passed: ${outcome.error}`);
-                return `Audit infrastructure failed open — the focus is recorded as passed without LLM review:\n${stripped}${focusNote}`;
+                return `Audit infrastructure failed open — the focus is recorded as passed without LLM review, so review gates stay closed:\n${stripped}${focusNote}`;
               }
               if (config.auditorModel === undefined) {
-                return `Audit passed on deterministic invariants only (no auditor model configured) — the focus is recorded in the verified trace:\n${stripped}${focusNote}`;
+                return `Audit passed on deterministic invariants only (no auditor model configured) — the focus is recorded in the verified trace, but review gates stay closed:\n${stripped}${focusNote}`;
               }
               return `Audit passed — the focus is recorded in the verified trace:\n${stripped}${focusNote}`;
             }
