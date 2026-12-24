@@ -25,6 +25,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   always block: set `auditorModel`, or remove the rule. The block reason
   and the `request_audit` result say when an audit didn't count
   (FR-122, FR-123).
+  Spec deltas:
+  `openspec/changes/lock-and-review-gate-gaps/specs/directive-gates/spec.md`.
 
 ### Fixed
 
@@ -35,6 +37,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   could leave the trace check with nothing to check against (FR-120).
   They can't replace an `auditorModel` your global file sets, either
   (FR-121). Each ignored value logs a warning.
+  Spec deltas:
+  `openspec/changes/lock-and-review-gate-gaps/specs/supervisor-config/spec.md`.
 
 ## [2.16.2] - 2026-11-25
 
