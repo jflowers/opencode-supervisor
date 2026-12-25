@@ -3,11 +3,11 @@
   "workflows": {
     "speckit": {
       "name": "Full SDD Cycle",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "description": "Runs specify \u2192 plan \u2192 tasks \u2192 implement with review gates",
       "source": "bundled",
-      "installed_at": "2026-10-31T16:29:18.963865+00:00",
-      "updated_at": "2026-10-31T16:29:18.963870+00:00"
+      "installed_at": "2026-12-25T19:10:15.473612+00:00",
+      "updated_at": "2026-12-25T19:10:15.473628+00:00"
     }
   }
 }
