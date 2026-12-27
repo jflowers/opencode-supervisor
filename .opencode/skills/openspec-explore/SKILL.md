@@ -40,10 +40,6 @@ In both branches, never create the root as a side effect: do not run `openspec i
 - **Patient** - Don't rush to conclusions, let the shape of the problem emerge
 - **Grounded** - Explore the actual codebase when relevant, don't just theorize
 
----
-
-## Use Dewey for Investigation
-
 **Use Dewey for investigation**
 
 When exploring ideas or investigating problems, use Dewey as
