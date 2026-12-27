@@ -68,8 +68,13 @@ opencode plugin "$(pwd)"
   with Gaze over `./src/... ./index.ts`: `gaze report` (pinned Gaze and
   `reading-stone`, no secret) and Gaze's reusable AI report (needs the
   `OPENCODE_CONFIG_CONTENT` secret, skips without it). Neither sets
-  thresholds. Bump the Gaze and reading-stone pins in both jobs
-  together.
+  thresholds. A Gaze gate runs inside `check`, the required check:
+  `gaze crap` over the same coverage with `--max-crapload` and
+  `--max-gaze-crapload` set to what main measured, no headroom. It
+  fails when coverage is missing or reads as 0%. A PR that adds an
+  uncovered function over CRAP 15 fails it; lower the limits when main
+  improves. Gaze and reading-stone are pinned in the workflow `env`
+  and repeated in the AI report job: bump them together.
 - No lint step is configured; match existing code style.
 
 ## Project Structure

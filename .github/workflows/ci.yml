@@ -8,6 +8,13 @@ on:
 permissions:
   contents: read
 
+# Gaze and reading-stone pins for the check job's gate and the gaze
+# report job. The gaze-ai-report job cannot read env, so its pins repeat
+# below; the gaze report job fails when a bump missed one of them.
+env:
+  GAZE_VERSION: v2.7.1
+  READING_STONE_VERSION: 0.3.0
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -43,6 +50,41 @@ jobs:
           path: ${{ runner.temp }}/gaze-artifact
           if-no-files-found: error
           retention-days: 7
+      # Gaze gate (issue #150): runs inside check, the required check, so
+      # it blocks the merge. No AI and no secrets. The limits are what
+      # main measured when the gate was added (CRAPload 22 and
+      # GazeCRAPload 141 over 314 functions at 96.8% line coverage), with
+      # no headroom: a PR that adds a function over the CRAP threshold
+      # without covering it fails. Lower them when main improves.
+      # unbound-force/gaze#563 asks for a gate on changed functions only;
+      # move to it once it is released.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.25"
+          cache: false
+      - name: Install gaze and reading-stone
+        run: |
+          go install "github.com/unbound-force/gaze/v2/cmd/gaze@${GAZE_VERSION}"
+          npm install -g "reading-stone@${READING_STONE_VERSION}"
+          gaze --version
+      # Without this file every function scores at 0% coverage.
+      - name: Check coverage is present for the gate
+        run: test -s coverage/lcov.info || { echo "::error::coverage/lcov.info is missing or empty"; exit 1; }
+      - name: Gaze gate
+        run: |
+          out="$RUNNER_TEMP/gaze-crap.json"
+          status=0
+          gaze crap ./src/... ./index.ts --analyzer gaze-analyzer-typescript \
+            --format=json --max-crapload 22 --max-gaze-crapload 141 \
+            > "$out" || status=$?
+          jq -r '.summary | "| Gaze gate | value |\n|---|---|\n| Functions | \(.total_functions) |\n| Average line coverage | \(.avg_line_coverage * 10 | round / 10)% |\n| CRAPload | \(.crapload) (max 22) |\n| GazeCRAPload | \(.gaze_crapload) (max 141) |"' "$out" >> "$GITHUB_STEP_SUMMARY" || true
+          # Scores at 0% coverage aren't a measurement: an analyzer that
+          # reads no lcov reports 0% and the gate must not trust it.
+          jq -e '.summary.total_functions > 0 and .summary.avg_line_coverage > 0' "$out" > /dev/null || {
+            echo "::error::gaze crap read no coverage from coverage/lcov.info (0% or no functions scored)"
+            exit 1
+          }
+          exit "$status"
 
   # Gaze report (FR-118). Report-only: no thresholds and no secrets, so it
   # also runs on fork PRs. ./src/... ./index.ts keeps test/, scripts/ and
@@ -54,11 +96,9 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-    env:
-      # Bump GAZE_VERSION with the reusable workflow's SHA and gaze-version
-      # below, and READING_STONE_VERSION with the setup input below.
-      GAZE_VERSION: v2.7.1
-      READING_STONE_VERSION: 0.3.0
+    # GAZE_VERSION and READING_STONE_VERSION come from the workflow env.
+    # Bump them with the reusable workflow's SHA, gaze-version and the
+    # setup input of the gaze-ai-report job below.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,8 +106,8 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24.x"
-      # The two gaze jobs cannot share env, so the pins repeat in the
-      # gaze-ai-report job; fail here when a bump missed one of them.
+      # The gaze-ai-report job cannot read env, so the pins repeat there;
+      # fail here when a bump missed one of them.
       - name: Check the pins agree
         run: |
           grep -q "gaze-version: ${GAZE_VERSION}\$" .github/workflows/ci.yml || { echo "::error::gaze-ai-report gaze-version is not ${GAZE_VERSION}"; exit 1; }
