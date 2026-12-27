@@ -12,8 +12,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   with Gaze and the `reading-stone` TypeScript analyzer: CRAP
   (complexity against line coverage) and GazeCRAP (complexity
   against what the tests assert). The report lands in the run
-  summary; the AI report runs where the opencode secret is set. No
-  threshold fails the build (FR-117..FR-119).
+  summary; the AI report runs where the opencode secret is set.
+  Neither report job fails the build on a score (FR-117..FR-119).
+- CI blocks merges that add code risk. The required `check` job
+  now runs `gaze crap` over its coverage and fails when CRAPload
+  passes 22 or GazeCRAPload passes 141, what `main` measured, so
+  a PR that adds an uncovered complex function fails `check`. It
+  also fails when the coverage is missing or reads as 0% (#150).
 
 ### Changed
 
