@@ -63,18 +63,24 @@ opencode plugin "$(pwd)"
   and bump the pin, rather than moving it back into this repo. Keep the
   `checks` in `publish.yml` in step with `ci.yml`.
 - CI (`.github/workflows/ci.yml`) runs the typecheck, both test runners,
-  and the package check on pull requests and pushes to `main`. The Bun
-  run writes `coverage/lcov.info`, and two report-only jobs score it
-  with Gaze over `./src/... ./index.ts`: `gaze report` (pinned Gaze and
-  `reading-stone`, no secret) and Gaze's reusable AI report (needs the
-  `OPENCODE_CONFIG_CONTENT` secret, skips without it). Neither sets
-  thresholds. A Gaze gate runs inside `check`, the required check:
-  `gaze crap` over the same coverage with `--max-crapload` and
-  `--max-gaze-crapload` set to what main measured, no headroom. It
-  fails when coverage is missing or reads as 0%. A PR that adds an
-  uncovered function over CRAP 15 fails it; lower the limits when main
-  improves. Gaze and reading-stone are pinned in the workflow `env`
-  and repeated in the AI report job: bump them together.
+  and the package check (job `test`) on pull requests and pushes to
+  `main`. The Bun run writes `coverage/lcov.info`, and two report-only
+  jobs score it with Gaze over `./src/... ./index.ts`: `gaze report`
+  (pinned Gaze and `reading-stone`, no secret) and Gaze's reusable AI
+  report (needs the `OPENCODE_CONFIG_CONTENT` secret, skips without
+  it). Neither sets thresholds. On pull requests, `base-coverage` runs
+  the same coverage command (`COVERAGE_COMMAND` in the workflow `env`)
+  at the PR's base commit, and `gaze-gate` calls Gaze's reusable gate,
+  which scores both sides and fails only on a function the PR added
+  over the threshold or made worse and now over it. The thresholds are
+  `baseline.new_function_threshold` and
+  `baseline.new_function_gaze_crap_threshold` in `.gaze.yaml` (15).
+  It fails when either side's coverage is missing or reads as 0%.
+  `check`, the required check, always runs and fails unless `test`
+  passed and the gate passed on a PR (it is skipped on pushes).
+  Gaze and reading-stone are pinned in the workflow `env` and repeated
+  in the gate and AI report jobs; the `gaze report` job fails when a
+  bump missed a copy, so bump them together.
 - No lint step is configured; match existing code style.
 
 ## Project Structure

@@ -1,0 +1,9 @@
+# Gaze settings. The CI gaze gate (.github/workflows/ci.yml, issue
+# #154) reads the baseline thresholds from this file at the PR head.
+baseline:
+  # The gate fails on a function the PR adds, or makes worse, when its
+  # score is above these. Gaze's default is 30; 15 keeps the gate as
+  # strict as the whole-repository limits it replaced, which counted
+  # functions at CRAP 15 and up.
+  new_function_threshold: 15
+  new_function_gaze_crap_threshold: 15
