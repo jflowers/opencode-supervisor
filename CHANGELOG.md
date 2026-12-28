@@ -14,11 +14,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   against what the tests assert). The report lands in the run
   summary; the AI report runs where the opencode secret is set.
   Neither report job fails the build on a score (FR-117..FR-119).
-- CI blocks merges that add code risk. The required `check` job
-  now runs `gaze crap` over its coverage and fails when CRAPload
-  passes 22 or GazeCRAPload passes 141, what `main` measured, so
-  a PR that adds an uncovered complex function fails `check`. It
-  also fails when the coverage is missing or reads as 0% (#150).
+- CI blocks merges that add code risk. On pull requests, Gaze's
+  reusable gate scores the PR and its base commit, each with its own
+  coverage from the same test command, and fails the required `check`
+  when the PR adds a function over CRAP or GazeCRAP 15, or makes a
+  function worse and leaves it over 15. Debt already on `main` does
+  not fail a PR that leaves it no worse. The gate fails when either
+  side's coverage is missing or reads as 0%. The report jobs move to
+  Gaze v2.11.0 with it (#150, #154).
 
 ### Changed
 

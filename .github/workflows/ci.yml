@@ -8,15 +8,21 @@ on:
 permissions:
   contents: read
 
-# Gaze and reading-stone pins for the check job's gate and the gaze
-# report job. The gaze-ai-report job cannot read env, so its pins repeat
-# below; the gaze report job fails when a bump missed one of them.
+# Gaze and reading-stone pins for the gaze report job. The two reusable
+# workflow jobs cannot read env, so their pins repeat below; the gaze
+# report job fails when a bump missed one of them.
+#
+# COVERAGE_COMMAND makes the coverage the gate compares: the test job
+# runs it on the PR and the base-coverage job on the PR's base commit.
+# Coverage from different commands is not comparable, so both read it
+# from here.
 env:
-  GAZE_VERSION: v2.7.1
+  GAZE_VERSION: v2.11.0
   READING_STONE_VERSION: 0.3.0
+  COVERAGE_COMMAND: bun test --coverage --coverage-reporter=lcov
 
 jobs:
-  check:
+  test:
     runs-on: ubuntu-latest
     env:
       # Keep tests from reading a global supervisor config.
@@ -31,16 +37,16 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
       # Coverage rides on the same run; the gaze jobs read the lcov file
-      # (openspec gaze-ci-report, FR-117). No threshold is set.
+      # (openspec gaze-ci-report, FR-117).
       - name: Test (Bun)
-        run: bun test --coverage --coverage-reporter=lcov
+        run: ${{ env.COVERAGE_COMMAND }}
       - name: Test (Node)
         run: npm run test:node
       - name: Verify package contents
         run: npm run verify:package
       # upload-artifact strips the common parent directory, so stage the
       # file to keep its coverage/ prefix: the gaze jobs download into the
-      # workspace root, where reading-stone reads coverage/lcov.info.
+      # checkout root, where reading-stone reads coverage/lcov.info.
       - name: Stage coverage for the gaze jobs
         run: mkdir -p "$RUNNER_TEMP/gaze-artifact/coverage" && cp coverage/lcov.info "$RUNNER_TEMP/gaze-artifact/coverage/"
       - name: Upload coverage for the gaze jobs
@@ -50,55 +56,93 @@ jobs:
           path: ${{ runner.temp }}/gaze-artifact
           if-no-files-found: error
           retention-days: 7
-      # Gaze gate (issue #150): runs inside check, the required check, so
-      # it blocks the merge. No AI and no secrets. The limits are what
-      # main measured when the gate was added (CRAPload 22 and
-      # GazeCRAPload 141 over 314 functions at 96.8% line coverage), with
-      # no headroom: a PR that adds a function over the CRAP threshold
-      # without covering it fails. Lower them when main improves.
-      # unbound-force/gaze#563 asks for a gate on changed functions only;
-      # move to it once it is released.
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+
+  # Coverage at the PR's base commit, for the gaze gate to score the base
+  # with. Runs beside the test job, on pull requests only.
+  base-coverage:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      XDG_CONFIG_HOME: ${{ github.workspace }}/.ci-xdg
+    steps:
+      - uses: actions/checkout@v7
         with:
-          go-version: "1.25"
-          cache: false
-      - name: Install gaze and reading-stone
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - name: Test (Bun) at the base commit
+        run: ${{ env.COVERAGE_COMMAND }}
+      - name: Stage coverage for the gaze gate
+        run: mkdir -p "$RUNNER_TEMP/gaze-artifact/coverage" && cp coverage/lcov.info "$RUNNER_TEMP/gaze-artifact/coverage/"
+      - name: Upload base coverage for the gaze gate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-base
+          path: ${{ runner.temp }}/gaze-artifact
+          if-no-files-found: error
+          retention-days: 7
+
+  # Gaze gate (issue #154): scores the PR and its base commit and fails
+  # only on what the PR changed, a new function over the threshold or a
+  # function made worse and now over it. The thresholds are in
+  # .gaze.yaml. No AI and no secrets. It fails closed when either
+  # coverage artifact is missing or reads as 0%. `!cancelled()` runs it
+  # even when a test job failed, so it fails on the missing coverage
+  # instead of being skipped. Pull requests only: it has no base on a
+  # push.
+  gaze-gate:
+    needs: [test, base-coverage]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+    uses: unbound-force/gaze/.github/workflows/reusable_gaze_gate.yml@9b13f896c81e2a1d0395a2b674d3edc3602c27ea # v2.11.0
+    with:
+      coverage-artifact: coverage
+      base-coverage-artifact: coverage-base
+      gaze-version: v2.11.0
+      analyzer: gaze-analyzer-typescript
+      packages: ./src/... ./index.ts
+      node-version: "24"
+      setup: npm install -g reading-stone@0.3.0
+
+  # The required check. The ruleset requires a check named `check`, and
+  # the gate is a reusable workflow, its own job, so this job joins the
+  # two. It always runs: GitHub counts a skipped required check as
+  # passing. It fails unless the tests passed and the gate passed on a
+  # pull request (a skipped or cancelled gate fails), or was skipped on
+  # a push.
+  check:
+    needs: [test, gaze-gate]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the tests and the gaze gate
+        env:
+          TEST: ${{ needs.test.result }}
+          GATE: ${{ needs.gaze-gate.result }}
+          EVENT: ${{ github.event_name }}
         run: |
-          go install "github.com/unbound-force/gaze/v2/cmd/gaze@${GAZE_VERSION}"
-          npm install -g "reading-stone@${READING_STONE_VERSION}"
-          gaze --version
-      # Without this file every function scores at 0% coverage.
-      - name: Check coverage is present for the gate
-        run: test -s coverage/lcov.info || { echo "::error::coverage/lcov.info is missing or empty"; exit 1; }
-      - name: Gaze gate
-        run: |
-          out="$RUNNER_TEMP/gaze-crap.json"
-          status=0
-          gaze crap ./src/... ./index.ts --analyzer gaze-analyzer-typescript \
-            --format=json --max-crapload 22 --max-gaze-crapload 141 \
-            > "$out" || status=$?
-          jq -r '.summary | "| Gaze gate | value |\n|---|---|\n| Functions | \(.total_functions) |\n| Average line coverage | \(.avg_line_coverage * 10 | round / 10)% |\n| CRAPload | \(.crapload) (max 22) |\n| GazeCRAPload | \(.gaze_crapload) (max 141) |"' "$out" >> "$GITHUB_STEP_SUMMARY" || true
-          # Scores at 0% coverage aren't a measurement: an analyzer that
-          # reads no lcov reports 0% and the gate must not trust it.
-          jq -e '.summary.total_functions > 0 and .summary.avg_line_coverage > 0' "$out" > /dev/null || {
-            echo "::error::gaze crap read no coverage from coverage/lcov.info (0% or no functions scored)"
-            exit 1
-          }
-          exit "$status"
+          set -euo pipefail
+          [ "$TEST" = success ] || { echo "::error::test: $TEST, want success"; exit 1; }
+          want_gate=skipped
+          [ "$EVENT" != pull_request ] || want_gate=success
+          [ "$GATE" = "$want_gate" ] || { echo "::error::gaze-gate: $GATE, want $want_gate"; exit 1; }
+          echo "test: $TEST, gaze-gate: $GATE"
 
   # Gaze report (FR-118). Report-only: no thresholds and no secrets, so it
   # also runs on fork PRs. ./src/... ./index.ts keeps test/, scripts/ and
   # the scaffolded .opencode/ code out of the scores.
   gaze:
     name: gaze report
-    needs: check
+    needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
     # GAZE_VERSION and READING_STONE_VERSION come from the workflow env.
-    # Bump them with the reusable workflow's SHA, gaze-version and the
-    # setup input of the gaze-ai-report job below.
+    # Bump them with the SHA, gaze-version and setup input of both
+    # reusable workflow jobs, gaze-gate above and gaze-ai-report below.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -106,13 +150,24 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24.x"
-      # The gaze-ai-report job cannot read env, so the pins repeat there;
-      # fail here when a bump missed one of them.
+      # The gaze-gate and gaze-ai-report jobs cannot read env, so the pins
+      # repeat there; fail here when a bump missed one of them. Each pin
+      # must appear once per job (two), and every copy must match.
       - name: Check the pins agree
         run: |
-          grep -q "gaze-version: ${GAZE_VERSION}\$" .github/workflows/ci.yml || { echo "::error::gaze-ai-report gaze-version is not ${GAZE_VERSION}"; exit 1; }
-          grep -q "reusable_gaze_ai_report.yml@[0-9a-f]\{40\} # ${GAZE_VERSION}\$" .github/workflows/ci.yml || { echo "::error::gaze-ai-report SHA comment is not ${GAZE_VERSION}"; exit 1; }
-          grep -q "setup: npm install -g reading-stone@${READING_STONE_VERSION}\$" .github/workflows/ci.yml || { echo "::error::gaze-ai-report reading-stone is not ${READING_STONE_VERSION}"; exit 1; }
+          f=.github/workflows/ci.yml
+          # agree <label> <line prefix> <expected rest of line>
+          agree() {
+            local all good
+            all="$(grep -cE "^ +$2" "$f" || true)"
+            good="$(grep -cE "^ +$2$3\$" "$f" || true)"
+            [ "$all" -eq 2 ] && [ "$good" -eq 2 ] || { echo "::error::$1: $good of $all copies match, want 2 of 2"; exit 1; }
+          }
+          agree "gaze-version is not ${GAZE_VERSION}" "gaze-version: " "${GAZE_VERSION//./\\.}"
+          agree "reading-stone is not ${READING_STONE_VERSION}" "setup: npm install -g reading-stone@" "${READING_STONE_VERSION//./\\.}"
+          agree "reusable workflow SHA comment is not ${GAZE_VERSION}" "uses: unbound-force/gaze/\\.github/workflows/reusable_gaze_" "(gate|ai_report)\\.yml@[0-9a-f]{40} # ${GAZE_VERSION//./\\.}"
+          shas="$(grep -oE 'reusable_gaze_(gate|ai_report)\.yml@[0-9a-f]{40}' "$f" | sed 's/.*@//' | sort -u | wc -l)"
+          [ "$shas" -eq 1 ] || { echo "::error::gaze-gate and gaze-ai-report pin different SHAs"; exit 1; }
       - name: Download coverage
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -155,13 +210,13 @@ jobs:
   # report only where OPENCODE_CONFIG_CONTENT is available (pushes to main,
   # same-repository branches); fork PRs skip it and pass. Report-only.
   gaze-ai-report:
-    needs: check
+    needs: test
     permissions:
       contents: read
-    uses: unbound-force/gaze/.github/workflows/reusable_gaze_ai_report.yml@d1de0a38a38451c1febccd4c0706847e9ff9a02a # v2.7.1
+    uses: unbound-force/gaze/.github/workflows/reusable_gaze_ai_report.yml@9b13f896c81e2a1d0395a2b674d3edc3602c27ea # v2.11.0
     with:
       coverage-artifact: coverage
-      gaze-version: v2.7.1
+      gaze-version: v2.11.0
       analyzer: gaze-analyzer-typescript
       packages: ./src/... ./index.ts
       node-version: "24"
