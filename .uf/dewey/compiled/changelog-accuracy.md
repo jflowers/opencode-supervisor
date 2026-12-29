@@ -1,7 +1,7 @@
 ---
 topic: changelog-accuracy
 tier: draft
-compiled_at: 2026-12-08T05:57:36Z
+compiled_at: 2026-12-29T14:55:26Z
 compiled_by: dewey-distill-auto
 synthesis_model: gpt-6.2-sol
 sources:
@@ -9,6 +9,7 @@ sources:
   - changelog-accuracy-20261026T000538-jay-flowers
   - changelog-accuracy-20261031T210506-jay-flowers
   - changelog-accuracy-20261031T210513-jay-flowers
+  - config-migration-20261025T190007-jay-flowers
 ---
 
 # changelog-accuracy
@@ -32,6 +33,12 @@ The opencode-supervisor 2.3.0 entry’s “32 new tests (182 total)” looked wr
 ## Make verification part of the release task
 
 Put a **Verify** line on the version-stamp task that derives the delta from added `test()` lines across changed test files instead of repeating the number already written in the CHANGELOG. [changelog-accuracy-20261031T210513-jay-flowers] Treat the task as incomplete whenever a review iteration adds tests, and have reviewers mechanically verify both the delta and the total before signing off. [changelog-accuracy-20261031T210506-jay-flowers, changelog-accuracy-20261031T210513-jay-flowers] Written reminders alone did not prevent the stale count from recurring. [changelog-accuracy-20261031T210506-jay-flowers, changelog-accuracy-20261031T210513-jay-flowers]
+
+## List every breaking configuration rename
+
+For a clean-break configuration rename, ship four mitigations together: a semver MAJOR bump, a README migration table mapping every old name to its new name and listing any removed variables, a BREAKING entry in the CHANGELOG listing each rename individually, and a startup log that reports the effective configuration—not just the defaults—so operators can spot silent fallback once legacy names are no longer read. [config-migration-20261025T190007-jay-flowers] Use a grep gate to verify that no live references to the old names remain outside historical artifacts, and track future detection and warning for legacy names in an issue. [config-migration-20261025T190007-jay-flowers]
+
+In opencode-supervisor 2.0.0, the `OPENCODE_AUDITOR_*` → `OPENCODE_SUPERVISOR_*` migration silently ignored legacy names by design, but the startup identity log reported the effective auditor model and variant at load time, giving operators a way to spot fallback without an alias layer. [config-migration-20261025T190007-jay-flowers]
 
 ## Open Conflicts
 
