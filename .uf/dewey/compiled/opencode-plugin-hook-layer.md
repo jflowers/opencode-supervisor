@@ -1,7 +1,7 @@
 ---
 topic: opencode-plugin-hook-layer
 tier: draft
-compiled_at: 2026-12-08T05:59:04Z
+compiled_at: 2026-12-29T14:56:45Z
 compiled_by: dewey-distill-auto
 synthesis_model: gpt-6.2-sol
 sources:
@@ -14,6 +14,13 @@ sources:
   - opencode-plugin-hook-layer-20261023T172457-jay-flowers
   - opencode-plugin-hook-layer-20261023T172459-jay-flowers
   - opencode-plugin-hook-layer-20261023T172505-jay-flowers
+  - config-resolution-20261030T221735-jay-flowers
+  - logging-20261030T221807-jay-flowers
+  - opencode-plugin-20261025T185959-jay-flowers
+  - plugin-architecture-20261030T221859-jay-flowers
+  - plugin-logging-20261030T221908-jay-flowers
+  - plugin-observability-20261030T222003-jay-flowers
+  - sdk-integration-20261030T221809-jay-flowers
 ---
 
 # opencode-plugin-hook-layer
@@ -26,9 +33,25 @@ sources:
 
 The repository has no `tsconfig`, so verify type soundness with a temporary config whose `typeRoots` points at the repository’s `node_modules/@types` and whose `types` is `['node']`; `bunx tsc` can resolve from the global cache without changing `bun.lock`. [opencode-plugin-hook-layer-20261023T131952-jay-flowers]
 
+Before using a new endpoint, verify its client method and request and response shapes against the installed SDK’s generated declarations; when delivery errors are swallowed, mocks that mirror a guessed API shape can pass while the real call fails silently. [sdk-integration-20261030T221809-jay-flowers, plugin-observability-20261030T222003-jay-flowers] For opencode-supervisor 2.5.0, `node_modules/@opencode-ai/sdk/dist/gen/types.gen.d.ts` and `sdk.gen.d.ts` confirmed that `POST /log` accepts `level` values `"debug" | "info" | "error" | "warn"` with `service`, `message`, and `extra`, and that `GET /config` returns `Config` with `model` and `small_model`. [sdk-integration-20261030T221809-jay-flowers]
+
 ## Configuration precedence must be reachable
 
 The README and FR-004 describe session plugin config → environment → defaults, but registered hooks receive only `sessionID` and call `resolveHookConfig()` without a session, so only environment values and defaults take effect at runtime. [opencode-plugin-hook-layer-20261023T164932-jay-flowers, opencode-plugin-hook-layer-20261023T164944-jay-flowers] Unit tests that pass a session directly to the resolver do not establish that users can reach that tier. [opencode-plugin-hook-layer-20261023T164932-jay-flowers, opencode-plugin-hook-layer-20261023T164944-jay-flowers] Trace each documented tier to a live call site; deliberately capture per-session config through a path such as `chat.params`, or remove or explicitly caveat the unsupported tier. [opencode-plugin-hook-layer-20261023T164932-jay-flowers, opencode-plugin-hook-layer-20261023T164944-jay-flowers]
+
+When per-hook configuration depends on a host API lookup such as `client.config.get` for the auditor model, memoize the in-flight promise, not just the successful result. [config-resolution-20261030T221735-jay-flowers] Success-only memoization in opencode-supervisor FR-058 let concurrent hooks each start a separate request with a 5-second timeout, stalling the tool-execution path during failures. [config-resolution-20261030T221735-jay-flowers] Give the shared attempt a timeout and back off after consecutive failures so a hanging endpoint causes at most one bounded stall per backoff window. [config-resolution-20261030T221735-jay-flowers]
+
+## Keep plugin identity and policy ownership explicit
+
+A plugin rename must cover the exported `PluginModule` ID, the hook layer’s session-config key, the pure resolver’s inline session-override lookup, `package.json`, `bun.lock`, and user-facing documentation. [opencode-plugin-20261025T185959-jay-flowers] Search the entire repository for the old name and classify every hit as historical or live; a `*.ts`-filtered search with zero live-code matches is the strongest check on the code itself. [opencode-plugin-20261025T185959-jay-flowers] Check host configuration files such as `opencode.json` separately: path-based registration is ID-agnostic, but a stale ID-based config lookup silently falls back to defaults. [opencode-plugin-20261025T185959-jay-flowers] Define the identity in one exported constant in the pure `src/` layer and reuse it for the plugin ID and configuration lookups. [opencode-plugin-20261025T185959-jay-flowers]
+
+Put pure tool-blocking policy logic—path normalization, segment-run matching, and reason cascades—in `src/tool-guard.ts`, not inline in `index.ts`, even if the hook already contains a small check such as the `approvals.json` basename check. [plugin-architecture-20261030T221859-jay-flowers] If new pure helpers can only be tested through `plugin.server()` or `dispatchToolBefore` harnesses, move them to the owning module and give them direct unit tests, as with `extractPolicyPaths` in `src/directives.ts`. [plugin-architecture-20261030T221859-jay-flowers]
+
+## Make plugin diagnostics observable
+
+When the host uses stdout and stderr for a TUI, route diagnostics through its structured `client.app.log` endpoint with a service tag rather than through `console.*`. [plugin-observability-20261030T222003-jay-flowers] Use fire-and-forget delivery with absorbed rejections and a bounded dedupe set keyed by level and message for warnings and errors, so per-step fail-open loops cannot flood the log. [plugin-observability-20261030T222003-jay-flowers] Mark entries as sent only after delivery succeeds, or queue failed entries and flush them after the first successful POST; recording a dedupe hit before delivery can permanently suppress a failed message. [logging-20261030T221807-jay-flowers]
+
+The host’s HTTP listener may not be ready during `server()` bootstrap, so config-file skips and directive-load failures can go unreported even when mocked-client tests pass. [logging-20261030T221807-jay-flowers, plugin-logging-20261030T221908-jay-flowers] Queue directive, config, and options load warnings and flush them from the per-use config builder on the first hook of each `server()` instance, when the listener is ready; defer the identity/version line to first-hook time too, but emit it only once per process. [plugin-logging-20261030T221908-jay-flowers, plugin-observability-20261030T222003-jay-flowers] Hold once-flags in an exported state object so test harnesses can reset them when re-registering the plugin. [plugin-logging-20261030T221908-jay-flowers] Report a failed host-model lookup as pending and retryable, not as authoritative absence, and announce the model if it resolves later. [plugin-logging-20261030T221908-jay-flowers]
 
 ## Isolate and clean up auditor sessions
 
