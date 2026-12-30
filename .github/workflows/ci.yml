@@ -17,7 +17,7 @@ permissions:
 # Coverage from different commands is not comparable, so both read it
 # from here.
 env:
-  GAZE_VERSION: v2.11.0
+  GAZE_VERSION: v2.11.1
   READING_STONE_VERSION: 0.3.0
   COVERAGE_COMMAND: bun test --coverage --coverage-reporter=lcov
 
@@ -96,11 +96,11 @@ jobs:
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     permissions:
       contents: read
-    uses: unbound-force/gaze/.github/workflows/reusable_gaze_gate.yml@9b13f896c81e2a1d0395a2b674d3edc3602c27ea # v2.11.0
+    uses: unbound-force/gaze/.github/workflows/reusable_gaze_gate.yml@5583b130748915abf92643a350690c33f2eb4e11 # v2.11.1
     with:
       coverage-artifact: coverage
       base-coverage-artifact: coverage-base
-      gaze-version: v2.11.0
+      gaze-version: v2.11.1
       analyzer: gaze-analyzer-typescript
       packages: ./src/... ./index.ts
       node-version: "24"
@@ -213,10 +213,10 @@ jobs:
     needs: test
     permissions:
       contents: read
-    uses: unbound-force/gaze/.github/workflows/reusable_gaze_ai_report.yml@9b13f896c81e2a1d0395a2b674d3edc3602c27ea # v2.11.0
+    uses: unbound-force/gaze/.github/workflows/reusable_gaze_ai_report.yml@5583b130748915abf92643a350690c33f2eb4e11 # v2.11.1
     with:
       coverage-artifact: coverage
-      gaze-version: v2.11.0
+      gaze-version: v2.11.1
       analyzer: gaze-analyzer-typescript
       packages: ./src/... ./index.ts
       node-version: "24"
