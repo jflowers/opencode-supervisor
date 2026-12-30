@@ -21,7 +21,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   function worse and leaves it over 15. Debt already on `main` does
   not fail a PR that leaves it no worse. The gate fails when either
   side's coverage is missing or reads as 0%. The report jobs move to
-  Gaze v2.11.0 with it (#150, #154).
+  Gaze v2.11.1 with it (#150, #154).
 
 ### Changed
 
