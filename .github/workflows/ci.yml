@@ -65,14 +65,19 @@ jobs:
     env:
       XDG_CONFIG_HOME: ${{ github.workspace }}/.ci-xdg
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - run: bun install --frozen-lockfile
       - name: Test (Bun) at the base commit
         run: ${{ env.COVERAGE_COMMAND }}
+        # The gate needs base coverage, not base test success: a failing
+        # base run still writes coverage/lcov.info. A run that produced no
+        # coverage still fails the stage step below, so the gate stays
+        # fail-closed.
+        continue-on-error: true
       - name: Stage coverage for the gaze gate
         run: mkdir -p "$RUNNER_TEMP/gaze-artifact/coverage" && cp coverage/lcov.info "$RUNNER_TEMP/gaze-artifact/coverage/"
       - name: Upload base coverage for the gaze gate
