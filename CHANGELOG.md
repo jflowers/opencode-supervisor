@@ -20,8 +20,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   when the PR adds a function over CRAP or GazeCRAP 15, or makes a
   function worse and leaves it over 15. Debt already on `main` does
   not fail a PR that leaves it no worse. The gate fails when either
-  side's coverage is missing or reads as 0%. The report jobs move to
-  Gaze v2.11.1 with it (#150, #154).
+  side's coverage is missing or reads as 0%. A failing base test run
+  still writes its coverage, so a red base scores instead of failing
+  every open PR. The report jobs move to Gaze v2.11.1 with it
+  (#150, #154).
 
 ### Changed
 
