@@ -24,6 +24,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   still writes its coverage, so a red base scores instead of failing
   every open PR. The report jobs move to Gaze v2.11.1 with it
   (#150, #154).
+- The documented Node 22.18 fallback floor is enforced and tested:
+  `package.json` declares `engines.node: ">=22.18"`, and CI runs
+  `npm run test:node` on Node 22.18 in a new `test-node` job wired
+  into the required `check`, so the floor is proven rather than
+  assumed. The floor exists because `node --test` runs the TypeScript
+  sources through type stripping, on by default only from 22.18.
+  AGENTS.md's testing note now says Node 22.18+, matching the runtime
+  line (#143).
 
 ### Changed
 

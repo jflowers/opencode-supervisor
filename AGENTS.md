@@ -64,7 +64,10 @@ opencode plugin "$(pwd)"
   `checks` in `publish.yml` in step with `ci.yml`.
 - CI (`.github/workflows/ci.yml`) runs the typecheck, both test runners,
   and the package check (job `test`) on pull requests and pushes to
-  `main`. The Bun run writes `coverage/lcov.info`, and two report-only
+  `main`. `test-node` runs the Node suite again on Node 22.18, the
+  fallback floor (`engines.node` in `package.json`), so the floor
+  itself is tested, not only the newest Node. The Bun run writes
+  `coverage/lcov.info`, and two report-only
   jobs score it with Gaze over `./src/... ./index.ts`: `gaze report`
   (pinned Gaze and `reading-stone`, no secret) and Gaze's reusable AI
   report (needs the `OPENCODE_CONFIG_CONTENT` secret, skips without
@@ -76,8 +79,9 @@ opencode plugin "$(pwd)"
   `baseline.new_function_threshold` and
   `baseline.new_function_gaze_crap_threshold` in `.gaze.yaml` (15).
   It fails when either side's coverage is missing or reads as 0%.
-  `check`, the required check, always runs and fails unless `test`
-  passed and the gate passed on a PR (it is skipped on pushes).
+  `check`, the required check, always runs and fails unless `test` and
+  `test-node` passed and the gate passed on a PR (it is skipped on
+  pushes).
   Gaze and reading-stone are pinned in the workflow `env` and repeated
   in the gate and AI report jobs; the `gaze report` job fails when a
   bump missed a copy, so bump them together.
@@ -144,7 +148,7 @@ opencode-supervisor/
 
 ## Testing Conventions
 
-- **Framework**: `node:test` with `node:assert/strict` (no external assertion libraries). Runs under both `bun test` and Node 22+ (`node --test`).
+- **Framework**: `node:test` with `node:assert/strict` (no external assertion libraries). Runs under both `bun test` and Node 22.18+ (`node --test`).
 - **Naming**: behavior-descriptive test titles (e.g., `test('stripNarrative isolates code and math steps', ...)`).
 - **Location**: `test/*.test.ts`.
 - **Isolation**: mock OpenCode clients (`session.create`, `session.prompt`, `session.promptAsync`, `session.abort`, `session.delete`, `client.app.log`, `client.config.get`) and injected `invokeModel` functions for hook-layer tests; no network access, and the only filesystem use is throwaway temp directories (env and XDG isolation in `withCleanSupervisorEnv`, `test/mocks.ts`).
