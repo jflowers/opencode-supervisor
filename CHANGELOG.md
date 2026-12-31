@@ -50,6 +50,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The audit and repair side-session timeouts now hold the event loop
+  open until they fire. Both timers were unref'd, so with a hung prompt
+  transport and nothing else pending, the loop drained before the
+  timeout rejection was delivered — on Node 22.18 that cancelled the
+  remaining audit tests and failed the new `test-node` CI leg. The
+  timers are cleared on every path, so they never outlive their race
+  (#143).
 - `lockGuards: true` now covers settings that weaken a guard without
   turning it off. A project config, plugin options, or the environment
   can no longer raise `maxTimeoutFailOpens` or

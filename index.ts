@@ -1281,7 +1281,10 @@ export function createInvokeModel(
               .catch((error: unknown) => log.error(`auditor side session abort failed open: ${errorText(error)}`));
             reject(new Error(`auditor side session timed out after ${boundedMs}ms`));
           }, boundedMs);
-          timer.unref?.();
+          // Ref'd on purpose (Node 22.18 floor): an unref'd timer does not
+          // keep the event loop alive, so with a hung prompt transport it is
+          // the only pending handle and the loop drains before the rejection
+          // is delivered. The finally clears it on every path.
         }),
       ]);
       if (prompted.data === undefined) {
@@ -1391,7 +1394,8 @@ export function createRepairInvoker(
         promptCall,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error(`repair side session timed out after ${boundedMs}ms`)), boundedMs);
-          timer.unref?.();
+          // Ref'd on purpose, same as the auditor race (Node 22.18 floor):
+          // the finally clears it on every path.
         }),
       ]);
       if (prompted.data === undefined) {
