@@ -37,6 +37,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (FR-122, FR-123).
   Spec deltas:
   `openspec/changes/lock-and-review-gate-gaps/specs/directive-gates/spec.md`.
+- Constitution v2.0.0 ratified: user-visible changes MUST update the
+  README and CHANGELOG in the same PR (#141).
 
 ### Fixed
 
