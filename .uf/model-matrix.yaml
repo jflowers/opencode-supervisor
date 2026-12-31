@@ -21,9 +21,7 @@ profiles:
 # pack file under .opencode/uf/packs/.
 packs:
   meta-prompt: spec-authoring
-  go: code-writing
   typescript: code-writing
-  python: code-writing
   content: content-writing
 
 # Task kind to capability. Mapping plan and tasks to
