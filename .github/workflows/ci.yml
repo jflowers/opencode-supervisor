@@ -57,6 +57,26 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The documented Node fallback floor: `node --test` runs the .ts
+  # sources through type stripping, on by default only from Node 22.18
+  # (the floor `engines.node` in package.json declares). The test job
+  # proves the suite on the newest Node; this leg proves it at the
+  # floor itself, so the support claim is tested rather than assumed.
+  test-node:
+    runs-on: ubuntu-latest
+    env:
+      # Keep tests from reading a global supervisor config.
+      XDG_CONFIG_HOME: ${{ github.workspace }}/.ci-xdg
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22.18"
+      - run: bun install --frozen-lockfile
+      - name: Test (Node 22.18)
+        run: npm run test:node
+
   # Coverage at the PR's base commit, for the gaze gate to score the base
   # with. Runs beside the test job, on pull requests only.
   base-coverage:
@@ -112,28 +132,30 @@ jobs:
       setup: npm install -g reading-stone@0.3.0
 
   # The required check. The ruleset requires a check named `check`, and
-  # the gate is a reusable workflow, its own job, so this job joins the
-  # two. It always runs: GitHub counts a skipped required check as
+  # the gate is a reusable workflow, its own job, so this job joins
+  # them. It always runs: GitHub counts a skipped required check as
   # passing. It fails unless the tests passed and the gate passed on a
   # pull request (a skipped or cancelled gate fails), or was skipped on
   # a push.
   check:
-    needs: [test, gaze-gate]
+    needs: [test, test-node, gaze-gate]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Require the tests and the gaze gate
         env:
           TEST: ${{ needs.test.result }}
+          NODE: ${{ needs.test-node.result }}
           GATE: ${{ needs.gaze-gate.result }}
           EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
           [ "$TEST" = success ] || { echo "::error::test: $TEST, want success"; exit 1; }
+          [ "$NODE" = success ] || { echo "::error::test-node: $NODE, want success"; exit 1; }
           want_gate=skipped
           [ "$EVENT" != pull_request ] || want_gate=success
           [ "$GATE" = "$want_gate" ] || { echo "::error::gaze-gate: $GATE, want $want_gate"; exit 1; }
-          echo "test: $TEST, gaze-gate: $GATE"
+          echo "test: $TEST, test-node: $NODE, gaze-gate: $GATE"
 
   # Gaze report (FR-118). Report-only: no thresholds and no secrets, so it
   # also runs on fork PRs. ./src/... ./index.ts keeps test/, scripts/ and

@@ -19,7 +19,8 @@
     "LICENSE"
   ],
   "engines": {
-    "opencode": ">=1.19.0"
+    "opencode": ">=1.19.0",
+    "node": ">=22.18"
   },
   "scripts": {
     "test": "bun test",
