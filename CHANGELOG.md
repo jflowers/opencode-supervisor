@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.17.0] - 2027-01-01
+
 ### Added
 
 - CI fails the build on Bun-only APIs. The new `npm run

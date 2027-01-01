@@ -78,7 +78,7 @@ package serves both runtimes (Section 9).
 ### 3.1 Install for yourself
 
 ```bash
-opencode plugin opencode-agent-supervisor@2.16.3 --global
+opencode plugin opencode-agent-supervisor@2.17.0 --global
 ```
 
 OpenCode downloads the package and adds it to the `plugin` array of
@@ -94,7 +94,7 @@ the repository runs the same supervisor version:
 
 ```json
 {
-  "plugin": ["opencode-agent-supervisor@2.16.3"]
+  "plugin": ["opencode-agent-supervisor@2.17.0"]
 }
 ```
 
