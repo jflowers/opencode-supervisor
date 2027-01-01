@@ -34,6 +34,57 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   sources through type stripping, on by default only from 22.18.
   AGENTS.md's testing note now says Node 22.18+, matching the runtime
   line (#143).
+- CI fails the build on Bun-only APIs. The new `npm run
+  check:bun-usage` scan rejects any `Bun.` global access or `bun:`
+  module import in `index.ts` and `src/`, the sources that ship to
+  both OpenCode runtimes. The typecheck cannot catch this: tsconfig
+  loads `bun-types`, so a Bun global typechecks fine and only fails
+  at runtime on a host without Bun. The required `test` job, the
+  release checks and `prepublishOnly` all run it (FR-131).
+- **One package now runs on both OpenCode v1 and v2.** The default
+  export is the dual-runtime shape
+  `{ ...Plugin.define({ id, setup }), server }`: a v1 host calls
+  `server()`, a v2 host calls `setup(ctx)`, and both load the same
+  tarball with no separate entry points. Supported ranges: v1
+  `>=1.18.29 <2.0.0` — 1.18.29 is the first release with the
+  object-entry `server()` shape — and v2 `>=2.7.0 <3.0.0`, declared
+  in `engines.opencode` and documented in README Section 9 (FR-124,
+  FR-130, #166). The v2 SDK, `@opencode/plugin`, joins the package
+  as an exact-pinned dependency — `2.7.0`, never a range, so a host
+  cannot resolve a `Plugin.define` shape the build was never tested
+  against — beside the v1 peer SDK `@opencode-ai/plugin`, whose
+  floor moves from 1.19.0 to 1.18.29 (FR-125).
+  Spec deltas:
+  `openspec/changes/support-opencode-v1-and-v2-from-one-pack/specs/`.
+- On v2, `setup(ctx)` wires the same behaviors through the `ctx`
+  API, and a `ctx` domain that is absent, mismatched, or throws
+  during setup never interrupts the supervised session: a
+  convenience feature (audit steering, memo enrichment, argument
+  repair, text tool-call recovery) disables itself with a logged
+  error and a memo or console notice, while security wiring (the
+  tool guard, the external-access gate, the protected-state check)
+  attempts every v2 registration path before declaring a guard
+  inactive — an inactive guard is recorded as a console report that
+  report-flood eviction cannot drop, plus a load-time log entry —
+  and a registered guard whose check throws fails closed (FR-124).
+  Per-session data (goal, agent, command, parentID) comes from
+  session events on v2, never from `ctx.location`, which is per
+  plugin instance (FR-132).
+- The external-access gate is host-agnostic. OpenCode v2 permits
+  paths outside the project by default where v1 asks; the supervisor
+  gate stays opt-in on both hosts and independent of the host
+  setting — `enabled: false` (the default) gates nothing on either
+  host, and an enabled gate blocks uncovered external writes
+  regardless of what the host would allow (FR-082, via FR-129).
+- CI proves the package on v2. The new `test-v2` job installs a
+  pinned OpenCode 2.7.0 binary (version and SHA256 pinned in the
+  workflow env, download URL constructed from the pin), verifies the
+  digest before the binary runs, loads the built package, and
+  exercises goal capture, audit pass/fail, a tool-guard block,
+  argument repair, text tool-call recovery, the memo and agent
+  console, the external-access gate, and `repair-only` mode —
+  failing when a behavior diverges from its v1 outcome. It is wired
+  into the required `check` beside the v1 legs (FR-127, FR-128).
 
 ### Changed
 
@@ -49,6 +100,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `openspec/changes/lock-and-review-gate-gaps/specs/directive-gates/spec.md`.
 - Constitution v2.0.0 ratified: user-visible changes MUST update the
   README and CHANGELOG in the same PR (#141).
+- `npm run verify:package` pins the dual-runtime manifest before
+  publish: both export keys must name the one entry file, the
+  shipped `index.ts` must carry the `...Plugin.define` spread beside
+  `server`, the v2 SDK must stay an exact-pinned dependency, and the
+  v1 SDK must stay a peer dependency (FR-124, FR-125).
 
 ### Fixed
 

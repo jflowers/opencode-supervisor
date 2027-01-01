@@ -1,6 +1,11 @@
 // Checks the npm tarball before publishing: the plugin entry and every
-// module it imports must ship, and repository tooling must not. Run with
-// `npm run verify:package` (prepublishOnly runs it too).
+// module it imports must ship, and repository tooling must not. The
+// manifest and the shipped entry must also keep the dual-runtime
+// contract (FR-124, FR-125): both export keys name the one entry file,
+// index.ts carries the v2 `...Plugin.define` spread beside the v1
+// `server`, the v2 SDK is an exact-pinned dependency, and the v1 SDK
+// stays a peer. Run with `npm run verify:package` (prepublishOnly runs
+// it too).
 import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 
@@ -10,8 +15,19 @@ function fail(message) {
 }
 
 const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+// One artifact serves both hosts (FR-124): a second entry file would
+// fork the dual-runtime contract, so both export keys name index.ts.
+if (pkg.exports?.['.'] !== './index.ts') fail("exports['.'] must be ./index.ts");
 if (pkg.exports?.['./server'] !== './index.ts') fail("exports['./server'] must be ./index.ts");
 if (typeof pkg.engines?.opencode !== 'string') fail('engines.opencode must declare the supported opencode range');
+// Both SDK entries (FR-125): the v2 SDK is an exact-pinned runtime
+// dependency — a range or tag could resolve a `Plugin.define` shape the
+// build was never tested against — and the v1 SDK stays a peer on the
+// host. Prerelease pins stay valid; only floating spellings fail.
+const v2Sdk = pkg.dependencies?.['@opencode/plugin'];
+if (typeof v2Sdk !== 'string' || v2Sdk.length === 0) fail('@opencode/plugin must be a dependency for the v2 export (FR-125)');
+if (!/^\d/.test(v2Sdk) || /[\^~><|*\s]/.test(v2Sdk)) fail(`@opencode/plugin must be an exact version, not a range or tag: '${v2Sdk}' (FR-125)`);
+if (!pkg.peerDependencies?.['@opencode-ai/plugin']) fail('@opencode-ai/plugin must stay in peerDependencies for the v1 host (FR-125)');
 if (pkg.dependencies?.['@opencode-ai/plugin']) fail('@opencode-ai/plugin belongs in peerDependencies, not dependencies');
 
 const [report] = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { encoding: 'utf8' }));
@@ -20,6 +36,16 @@ const files = new Set(report.files.map((f) => f.path));
 const required = ['package.json', 'index.ts', 'README.md', 'CHANGELOG.md', 'LICENSE'];
 for (const name of readdirSync('src')) if (name.endsWith('.ts')) required.push(`src/${name}`);
 for (const file of required) if (!files.has(file)) fail(`missing from the tarball: ${file}`);
+
+// The dual-runtime export (FR-124): the shipped entry must carry both
+// loaders on one export — the v2 `...Plugin.define({ id, setup })`
+// spread beside the v1 `server` — or one host loads the artifact and
+// finds nothing to call. The export is one line today; a rewrite that
+// splits it updates this gate with it.
+const dualExport = /export\s+(?:const|default)[^\n]*\.\.\.\s*Plugin\.define\s*\([^\n]*\bserver\b/;
+if (!dualExport.test(readFileSync('index.ts', 'utf8'))) {
+  fail('index.ts must export { ...Plugin.define({ id, setup }), server } — the dual-runtime shape (FR-124)');
+}
 
 const forbidden = [/^\.opencode\//, /^\.uf\//, /^\.specify\//, /^openspec\//, /^test\//, /^scripts\//, /^\.github\//, /^node_modules\//, /^bun\.lock$/, /^opencode\.json$/];
 for (const file of files) if (forbidden.some((re) => re.test(file))) fail(`should not ship: ${file}`);

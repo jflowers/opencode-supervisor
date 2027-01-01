@@ -19,7 +19,8 @@ uf toolkit but isn't an Unbound Force project.
 ## Build & Test Commands
 
 ```bash
-# Install dependencies (the plugin entry imports @opencode-ai/plugin)
+# Install dependencies (the entry imports the v1 SDK @opencode-ai/plugin
+# and the exact-pinned v2 SDK @opencode/plugin)
 bun install
 
 # Test (Bun — primary)
@@ -31,8 +32,15 @@ npm run test:node
 # Typecheck (plugin source; tests are not yet type-clean)
 bun run typecheck
 
-# Check the npm tarball contents
+# Fail on Bun-only APIs in index.ts and src/ (FR-131)
+npm run check:bun-usage
+
+# Check the npm tarball contents and the dual-runtime export contract
 npm run verify:package
+
+# Smoke-test the built package on an OpenCode v2 host (CI pins 2.7.0;
+# needs a v2 opencode on PATH, or pass --opencode <binary>)
+node scripts/v2-smoke.mjs
 
 # Register the plugin with OpenCode (local development)
 # Either add "./index.ts" to the "plugin" array in opencode.json, or:
@@ -40,7 +48,16 @@ opencode plugin "$(pwd)"
 ```
 
 - No build step: OpenCode executes the TypeScript directly, and the npm
-  package ships the `.ts` sources (`exports["./server"]` is `./index.ts`).
+  package ships the `.ts` sources (`exports["."]` and
+  `exports["./server"]` both resolve to `./index.ts`).
+- One package serves both OpenCode hosts (FR-124): the default export is
+  `{ ...Plugin.define({ id, setup }), server }` — v1 (>=1.18.29) calls
+  `server()`, v2 (>=2.7.0 <3.0.0) calls `setup(ctx)` — and
+  `engines.opencode` declares both ranges. The v2 SDK `@opencode/plugin`
+  is the package's one runtime dependency, exact-pinned per FR-125 and a
+  deliberate exception to the no-runtime-dependencies principle: a range
+  could resolve a `Plugin.define` shape the build was never tested
+  against. The v1 SDK `@opencode-ai/plugin` stays a peer (>=1.18.29).
 - Published to npm as `opencode-agent-supervisor`. Release: one
   dispatch from `main` with the tag
   (`gh workflow run publish.yml -f tag=v<version>`); it creates the tag,
@@ -62,11 +79,21 @@ opencode plugin "$(pwd)"
   provenance and creates the GitHub release. Releasing through ship is deliberate; fix the pipeline there
   and bump the pin, rather than moving it back into this repo. Keep the
   `checks` in `publish.yml` in step with `ci.yml`.
-- CI (`.github/workflows/ci.yml`) runs the typecheck, both test runners,
-  and the package check (job `test`) on pull requests and pushes to
+- CI (`.github/workflows/ci.yml`) runs the typecheck, the Bun-only-API
+  scan (`npm run check:bun-usage`, FR-131), both test runners, and the
+  package check (job `test`) on pull requests and pushes to
   `main`. `test-node` runs the Node suite again on Node 22.18, the
   fallback floor (`engines.node` in `package.json`), so the floor
-  itself is tested, not only the newest Node. The Bun run writes
+  itself is tested, not only the newest Node. The `test-v2` leg
+  (FR-127) installs a pinned OpenCode v2 binary — version and SHA256
+  in the workflow `env`, download URL constructed from the pinned
+  version, digest verified before the binary runs — and
+  `scripts/v2-smoke.mjs` loads the `npm pack` tarball the way a user
+  installs it and exercises goal capture, audit pass/fail, a
+  tool-guard block, argument repair, text tool-call recovery, the
+  memo and agent console, the external-access gate, and `repair-only`
+  mode, failing when a behavior diverges from its v1 outcome
+  (FR-128). The Bun run writes
   `coverage/lcov.info`, and two report-only
   jobs score it with Gaze over `./src/... ./index.ts`: `gaze report`
   (pinned Gaze and `reading-stone`, no secret) and Gaze's reusable AI
@@ -79,26 +106,29 @@ opencode plugin "$(pwd)"
   `baseline.new_function_threshold` and
   `baseline.new_function_gaze_crap_threshold` in `.gaze.yaml` (15).
   It fails when either side's coverage is missing or reads as 0%.
-  `check`, the required check, always runs and fails unless `test` and
-  `test-node` passed and the gate passed on a PR (it is skipped on
-  pushes).
+  `check`, the required check, always runs and fails unless `test`,
+  `test-node` and `test-v2` passed and the gate passed on a PR (the
+  gate is skipped on pushes).
   Gaze and reading-stone are pinned in the workflow `env` and repeated
   in the gate and AI report jobs; the `gaze report` job fails when a
-  bump missed a copy, so bump them together.
+  bump missed a copy, so bump them together. The v2 binary version and
+  digest are pinned in the same `env`, and a pin check inside the leg
+  fails when they drift (a second copy, a `v` prefix, a URL not built
+  from the version pin) — bump them together too.
 - No lint step is configured; match existing code style.
 
 ## Project Structure
 
 ```text
 opencode-supervisor/
-├── index.ts               # Plugin entry: Hooks API wiring (event, chat.message, tool.execute, agent tools), pluginConfig
+├── index.ts               # Dual-runtime plugin entry: exports { ...Plugin.define({ id, setup }), server } (FR-124); v1 hook wiring, v2 ctx adapter, pluginConfig
 ├── src/
 │   ├── auditor.ts         # Peer audit: config resolution, deterministic invariants, injected-model LLM audit
 │   ├── arg-repair.ts      # Tool-arg repair: JSON-schema subset validator, deterministic repairs, repair-model prompt and parser
 │   ├── stripper.ts        # Narrative stripping (code_and_math / balanced / strict; path-bearing steps survive the first two, FR-068)
 │   ├── memo.ts            # Supervisor memo builder (goal, directives, reminders, solved items, agent reports, critiques; bounded)
 │   ├── reminders.ts       # Agent-console reminders: pure storage and memo rendering
-│   ├── console.ts         # Agent-console second slice: report records, recall views, retention constants, request_audit focus cap
+│   ├── console.ts         # Agent-console second slice: report records (system slots are eviction-protected, FR-124), recall views, retention constants, request_audit focus cap
 │   ├── records.ts         # Shared leaf: SolvedItem / CritiqueRecord shapes and the takeMostRecent bound (breaks the memo ↔ console cycle)
 │   ├── plugin-id.ts       # Shared leaf: PLUGIN_ID (plugin id, session-config key, log service tag)
 │   ├── directives.ts      # Engineer directives: parsing, rule compilation, matching, rendering
@@ -125,9 +155,15 @@ opencode-supervisor/
 │   ├── guard-profiles.test.ts # Profile validation, matching, inheritance, guard lock, and hook-layer scoping tests (node:test, Bun and Node)
 │   ├── external-access.test.ts # External-access detection, grants, requests, question minting, memo, config/lock, and hook-layer gate tests (node:test, Bun and Node)
 │   ├── text-tool-call.test.ts # Text tool-call shapes, code masking, last-turn assessment, config, and hook-layer idle-steer tests (node:test, Bun and Node)
-│   └── plugin-injected.test.ts # Injected-args reader, rendering, and auditor-prompt section tests (node:test, Bun and Node)
+│   ├── plugin-injected.test.ts # Injected-args reader, rendering, and auditor-prompt section tests (node:test, Bun and Node)
+│   ├── v2-adapter.test.ts # v2 adapter: mock-ctx setup, error boundaries, degradation records, session data from events not ctx.location (FR-124, FR-132; node:test, Bun and Node)
+│   ├── check-bun-usage.test.ts # FR-131 build-time scan: clean tree passes, Bun usage fails naming file and line, missing sources fail closed (node:test, Bun and Node)
+│   ├── ci-check.test.ts # FR-127 check-job contract: v1 legs stay required, check passes when the v2 leg passes (node:test, Bun and Node)
+│   └── verify-package.test.ts # FR-124/FR-125 package gates: one entry for both export keys, the dual-export spread, the exact-pinned v2 SDK, the v1 peer (node:test, Bun and Node)
 ├── scripts/
-│   └── verify-package.mjs # Checks the npm tarball: every module ships, repo tooling doesn't
+│   ├── check-bun-usage.mjs # FR-131 build-time scan: fails on Bun. globals and bun: imports in index.ts and src/
+│   ├── v2-smoke.mjs # FR-127/FR-128 v2 CI leg: npm-packs the plugin, loads it in a pinned OpenCode v2 binary, asserts each supervisor behavior matches v1
+│   └── verify-package.mjs # Checks the npm tarball: every module ships, repo tooling doesn't; pins the dual export and both SDK entries (FR-124, FR-125)
 ├── skills/
 │   └── reasoning-auditor/ # Standalone skill alternative (no middleware required)
 ├── openspec/              # OpenSpec change management (changes/, specs/, schemas/)
@@ -264,21 +300,24 @@ before writing or reviewing code.
 
 ## Architecture
 
-`index.ts` wires OpenCode's hooks and holds all session state. The logic is
-in pure `src/` modules. README Section 4 explains the behavior, and
+`index.ts` wires OpenCode's hooks and holds all session state — the v1
+hook map from `server()` and the v2 adapter from `setup(ctx)`. The logic
+is in pure `src/` modules. README Section 4 explains the behavior,
+Section 9 the supported OpenCode versions and v2 differences, and
 `openspec/specs/` holds the requirements that the code cites as `FR-NNN`.
 
 | Part | Where | What to know before you change it |
 |------|-------|-----------------------------------|
+| Dual export | `index.ts` | One default export serves both hosts: `{ ...Plugin.define({ id, setup }), server }` — `Plugin.define` comes from the exact-pinned `@opencode/plugin` (FR-125). v1 calls `server()`, v2 calls `setup(ctx)`. A v2 wiring failure degrades per feature and never interrupts the session; a guard that cannot register becomes an eviction-protected console record (FR-124). Per-session data comes from session events, never `ctx.location` (FR-132). |
 | Audit | `src/stripper.ts`, `src/auditor.ts` | Invariants run first, then a peer model in a side session. With no auditor model set, it uses OpenCode's `small_model`, then `model`; with none of those, only the invariants run. |
 | Delivery | `index.ts` | Minor findings steer; severe ones abort, then steer. Reserve the `maxRegenerations` slot before any `await`. Subagent sessions aren't steered. |
 | Verified trace | `index.ts`, `src/path-tokens.ts` | It records which paths the reasoning named, and the guard checks calls against it. A blocked call waits up to 10 seconds for an audit in flight. |
 | Tool guard | `src/tool-guard.ts`, `src/guard-profiles.ts` | Scan every argument except authored content, so unknown and MCP tools stay covered. |
 | Directives and gates | `src/directives.ts`, `src/gates.ts` | Directives load at start, and a bad file is skipped with a warning. Approvals are read fresh on each call and fail closed. |
-| External access | `src/external-access.ts` | Opt-in. A read grant never covers a write. The plugin never writes the grants file. |
+| External access | `src/external-access.ts` | Opt-in. A read grant never covers a write. The plugin never writes the grants file. The gate is host-agnostic: v2 permits external paths by default, and an enabled gate still blocks uncovered external writes (FR-082). |
 | Argument repair | `src/arg-repair.ts` | Runs before the guard. It recovers values and never invents them. |
 | Text tool calls | `src/text-tool-call.ts` | Asks the agent to make the real call; never runs the parsed one. |
-| Memo and console | `src/memo.ts`, `src/reminders.ts`, `src/console.ts` | Report text never enters an audit prompt. |
+| Memo and console | `src/memo.ts`, `src/reminders.ts`, `src/console.ts` | Report text never enters an audit prompt. Plugin-authored system records (an inactive-guard notice) are eviction-protected, outside the report cap (FR-124). |
 | Configuration | `src/config-file.ts`, `index.ts` | `profiles` and `lockGuards` count only in the global file. |
 
 Mistakes this repo has made before:

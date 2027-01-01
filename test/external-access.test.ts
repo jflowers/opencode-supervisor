@@ -27,6 +27,7 @@ import {
   decideExternalAccess,
   expandGrantPath,
   findExternalPaths,
+  gateEvaluatesCall,
   grantCovers,
   isExternalPath,
   isGateNeutralTool,
@@ -857,5 +858,653 @@ test('a project config cannot turn off a gate the locked global file enables (FR
     fs.writeFileSync(path.join(globalDir, 'config.json'), JSON.stringify({ externalAccess: { enabled: true } }));
     const unlocked = await startPlugin(null, { projectConfig: { externalAccess: { enabled: false } } });
     await callTool(unlocked.hooks, newSession(), 'write', { filePath: '/data/x.json', content: '{}' });
+  });
+});
+
+// ── v2 host: supervisor opt-in (FR-082/FR-089 as modified by
+// support-opencode-v1-and-v2-from-one-pack, design D5) ──
+// FR-126: the v1 tests above are untouched; these are additive.
+
+test('gateEvaluatesCall: the supervisor enabled flag alone decides — no host input exists (FR-082, FR-129)', () => {
+  // Disabled: the gate evaluates nothing, on any host — a v2 core that
+  // permits external paths by default does not arm it.
+  assert.equal(gateEvaluatesCall(false, 'write'), false);
+  assert.equal(gateEvaluatesCall(false, 'bash'), false);
+  assert.equal(gateEvaluatesCall(false, 'read'), false);
+  assert.equal(gateEvaluatesCall(false, 'question'), false);
+  // Enabled: every call is evaluated except the gate-neutral tools.
+  assert.equal(gateEvaluatesCall(true, 'write'), true);
+  assert.equal(gateEvaluatesCall(true, 'bash'), true);
+  assert.equal(gateEvaluatesCall(true, 'read'), true);
+  assert.equal(gateEvaluatesCall(true, 'question'), false);
+  assert.equal(gateEvaluatesCall(true, 'webfetch'), false);
+  assert.equal(gateEvaluatesCall(true, 'task'), false);
+});
+
+type V2HookHandler = (event: Record<string, unknown>) => Promise<void> | void;
+
+/**
+ * Starts the plugin the way an OpenCode v2 host does — `plugin.setup(ctx)`
+ * (FR-124) — on `directory`, with the supervisor `config` reaching the
+ * plugin through the plugin-options tier (`ctx.options` →
+ * `server(input, ctx.options)`). The mock models v2's permissive core:
+ * its `permission` domain is allow-by-default (the `external_directory`
+ * default) and instrumented, so a test can prove the supervisor's gate
+ * decided without ever consulting it (design D5 — deferring to host
+ * permission was rejected as a silent protection downgrade). The exact v2
+ * permission API shape is irrelevant: nothing in the plugin may call it.
+ */
+async function startV2AccessPlugin(
+  directory: string,
+  config: Record<string, unknown> | null = null
+): Promise<{
+  cleanup: () => Promise<void>;
+  toolHooks: Map<string, V2HookHandler>;
+  registeredTools: () => Map<string, { name: string }>;
+  hostPermissionConsulted: boolean;
+}> {
+  const toolHooks = new Map<string, V2HookHandler>();
+  const sessionHooks = new Map<string, V2HookHandler>();
+  let transform: ((editor: unknown) => void) | null = null;
+  const handle: {
+    cleanup: () => Promise<void>;
+    toolHooks: Map<string, V2HookHandler>;
+    sessionHooks: Map<string, V2HookHandler>;
+    registeredTools: () => Map<string, { name: string }>;
+    toolTransform: () => ((editor: unknown) => void) | null;
+    hostPermissionConsulted: boolean;
+  } = {
+    cleanup: async () => {},
+    toolHooks,
+    // Task 3.2: the session hooks are exposed so the FR-089 tests can
+    // drive goal capture (prompt) and memo rendering (context) on v2.
+    sessionHooks,
+    registeredTools: (): Map<string, { name: string }> => {
+      assert.ok(typeof transform === 'function', 'the console tools wiring registered');
+      const tools = new Map<string, { name: string }>();
+      transform({ add: (definition: { name: string }) => tools.set(definition.name, definition) });
+      return tools;
+    },
+    // Task 3.2: null when the console tools never registered (FR-089
+    // repair-only) — `registeredTools` asserts instead of reporting.
+    toolTransform: (): ((editor: unknown) => void) | null => transform,
+    hostPermissionConsulted: false,
+  };
+  const unused = (name: string) => async (): Promise<never> => {
+    throw new Error(`${name} is not exercised by the v2 external-access tests`);
+  };
+  const waiters: Array<() => void> = [];
+  const ctx = {
+    location: { directory },
+    options: config === null ? {} : { config },
+    // The v2 core's permission surface, allow-by-default. Instrumented: the
+    // supervisor's gate must never consult it (design D5).
+    permission: {
+      check: (): { allowed: boolean } => {
+        handle.hostPermissionConsulted = true;
+        return { allowed: true };
+      },
+    },
+    event: {
+      // No bus events reach these tests; the stream idles until cleanup.
+      subscribe: (options: { signal?: AbortSignal }) => {
+        options.signal?.addEventListener(
+          'abort',
+          () => {
+            while (waiters.length > 0) waiters.shift()!();
+          },
+          { once: true }
+        );
+        return {
+          [Symbol.asyncIterator]: () => ({
+            next: async (): Promise<IteratorResult<Record<string, unknown>>> => {
+              await new Promise<void>((resolve) => {
+                waiters.push(resolve);
+              });
+              return { done: true, value: undefined };
+            },
+          }),
+        };
+      },
+    },
+    session: {
+      hook: async (name: string, handler: V2HookHandler) => {
+        sessionHooks.set(name, handler);
+        return { dispose: async () => { sessionHooks.delete(name); } };
+      },
+      // Root sessions: the gate's ancestor lookup for inherited session
+      // grants gets a parentless session, as the host would answer.
+      get: async () => ({ id: 'v2-root-session' }),
+      create: unused('session.create'),
+      prompt: unused('session.prompt'),
+      wait: unused('session.wait'),
+      synthetic: unused('session.synthetic'),
+      switchModel: unused('session.switchModel'),
+      remove: unused('session.remove'),
+      interrupt: unused('session.interrupt'),
+      context: unused('session.context'),
+    },
+    tool: {
+      hook: async (name: string, handler: V2HookHandler) => {
+        toolHooks.set(name, handler);
+        return { dispose: async () => { toolHooks.delete(name); } };
+      },
+      transform: async (callback: (editor: unknown) => void) => {
+        transform = callback;
+        return { dispose: async () => { transform = null; } };
+      },
+      list: unused('tool.list'),
+    },
+  };
+  const cleanup = await plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0]);
+  handle.cleanup = async () => {
+    await (cleanup ?? (async () => {}));
+  };
+  return handle;
+}
+
+test('on a v2 host the enabled gate blocks an uncovered external write the host core would allow (FR-082)', async () => {
+  await withCleanAccessEnv(async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'supervisor-v2-access-'));
+    fs.mkdirSync(path.join(dir, '.opencode', 'supervisor'), { recursive: true });
+    const v2 = await startV2AccessPlugin(dir, { externalAccess: { enabled: true } });
+    try {
+      const before = v2.toolHooks.get('execute.before');
+      assert.ok(typeof before === 'function', 'the v2 security wiring registered execute.before');
+      // The facade's console fallback (FR-124) carries the block to the
+      // engineer's log channel; capture it around the blocked call.
+      const errorLines: string[] = [];
+      const originalError = console.error;
+      console.error = (...args: unknown[]) => {
+        errorLines.push(args.map(String).join(' '));
+      };
+      try {
+        // v2 collapses v1's (input, output) pair into one mutable event —
+        // the args ride event.input (design D3). The mocked host would allow
+        // this call (nothing on the host denies it); the supervisor's own
+        // opt-in gate still blocks it.
+        await assert.rejects(
+          before({
+            tool: 'write',
+            sessionID: 'v2-gate-on',
+            id: 'call-1',
+            input: { filePath: '/data/shared/out.json', content: '{}' },
+          }),
+          (error: Error) =>
+            /Execution blocked: Tool 'write' blocked by external-access supervision: write access to \/data\/shared\/out\.json outside the project root/.test(error.message) &&
+            /request_access/.test(error.message) &&
+            /\.opencode\/supervisor\/external-access\.json/.test(error.message)
+        );
+      } finally {
+        console.error = originalError;
+      }
+      // The supervisor decided on its own — the host's allow-by-default
+      // permission surface was never consulted (design D5).
+      assert.equal(v2.hostPermissionConsulted, false);
+      assert.ok(errorLines.some((line) => /blocked tool 'write'/.test(line) && /external-access/.test(line)));
+      // The remedy the block reason names works through the v2 adapter:
+      // the engineer adds a grants-file entry, and the retry passes.
+      fs.writeFileSync(
+        path.join(dir, '.opencode', 'supervisor', 'external-access.json'),
+        JSON.stringify([{ path: '/data/shared', mode: 'read-write' }])
+      );
+      await before({ tool: 'write', sessionID: 'v2-gate-on', id: 'call-2', input: { filePath: '/data/shared/out.json', content: '{}' } });
+      // An internal write never reaches the gate's block.
+      await before({ tool: 'write', sessionID: 'v2-gate-on', id: 'call-3', input: { filePath: 'src/a.ts', content: 'x' } });
+      // Enabled at load, the sixth console tool registered on v2.
+      assert.deepEqual([...v2.registeredTools().keys()].sort(), [
+        'forget_reminder',
+        'recall',
+        'remind_me',
+        'report',
+        'request_access',
+        'request_audit',
+      ]);
+    } finally {
+      await v2.cleanup();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('on a v2 host with the gate off, external paths stay ungated and request_access stays unregistered (FR-089)', async () => {
+  await withCleanAccessEnv(async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'supervisor-v2-access-'));
+    fs.mkdirSync(path.join(dir, '.opencode', 'supervisor'), { recursive: true });
+    // No externalAccess config anywhere: the default is off, and the v2
+    // host's own permissive default is all that remains (FR-089).
+    const v2 = await startV2AccessPlugin(dir, null);
+    try {
+      const before = v2.toolHooks.get('execute.before');
+      assert.ok(typeof before === 'function', 'the v2 security wiring registered execute.before');
+      const lines: string[] = [];
+      const sinks = { log: console.log, warn: console.warn, error: console.error };
+      const capture = (...args: unknown[]): void => {
+        lines.push(args.map(String).join(' '));
+      };
+      console.log = capture;
+      console.warn = capture;
+      console.error = capture;
+      try {
+        await before({ tool: 'write', sessionID: 'v2-gate-off', id: 'call-1', input: { filePath: '/data/shared/out.json', content: '{}' } });
+        await before({ tool: 'bash', sessionID: 'v2-gate-off', id: 'call-2', input: { command: 'cat /etc/hosts > /tmp/hosts.copy' } });
+      } finally {
+        console.log = sinks.log;
+        console.warn = sinks.warn;
+        console.error = sinks.error;
+      }
+      assert.equal(lines.some((line) => /external-access/.test(line)), false, 'the disabled gate touches nothing');
+      // Five console tools — request_access registers only when enabled.
+      assert.deepEqual([...v2.registeredTools().keys()].sort(), [
+        'forget_reminder',
+        'recall',
+        'remind_me',
+        'report',
+        'request_audit',
+      ]);
+    } finally {
+      await v2.cleanup();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ── v2 host: read policy, config tiers, and the lock (task 3.2;
+// FR-082/FR-088/FR-089 as modified by
+// support-opencode-v1-and-v2-from-one-pack) ──
+// FR-126: additive only — every test above is untouched.
+
+/** The handle `startV2AccessPlugin` returns. */
+type V2AccessPlugin = Awaited<ReturnType<typeof startV2AccessPlugin>>;
+
+/**
+ * Captures every console sink — on a v2 host the facade routes the
+ * plugin's log entries there (FR-124 console fallback) — until
+ * `restore` runs. Keeps test output clean and log lines assertable.
+ */
+const captureConsole = (): { lines: string[]; restore: () => void } => {
+  const lines: string[] = [];
+  const sinks = { log: console.log, warn: console.warn, error: console.error };
+  const capture = (...args: unknown[]): void => {
+    lines.push(args.map(String).join(' '));
+  };
+  console.log = capture;
+  console.warn = capture;
+  console.error = capture;
+  return {
+    lines,
+    restore: (): void => {
+      console.log = sinks.log;
+      console.warn = sinks.warn;
+      console.error = sinks.error;
+    },
+  };
+};
+
+/** Runs one external write through the v2 before hook: 'blocked' or 'passed'. */
+const v2WriteOutcome = async (v2: V2AccessPlugin, sessionID: string): Promise<'blocked' | 'passed'> => {
+  const before = v2.toolHooks.get('execute.before');
+  assert.ok(typeof before === 'function', 'the v2 security wiring registered execute.before');
+  try {
+    await before({ tool: 'write', sessionID, id: 'call-1', input: { filePath: '/data/shared/out.json', content: '{}' } });
+    return 'passed';
+  } catch (error) {
+    assert.match((error as Error).message, /blocked by external-access supervision/);
+    return 'blocked';
+  }
+};
+
+/**
+ * Seeds a pending access request directly into session state and
+ * returns the plugin-worded question text (src/external-access.ts
+ * `accessQuestionText`). Driving the matching `question` tool event
+ * with an allowing answer would mint a session grant if any
+ * external-access machinery ran — the FR-089 tests below prove it
+ * does not when the gate is off or the mode is repair-only.
+ */
+const seedAccessRequest = (sessionID: string): string => {
+  const question =
+    '[supervisor access request ax1] The agent requests READ-WRITE access outside the project root: /data/shared. Justification: Seeded for the test. Grant it?';
+  sessionState.get(sessionID).pendingAccessRequests.push({
+    id: 'ax1',
+    path: '/data/shared',
+    mode: 'read-write',
+    justification: 'Seeded for the test.',
+    question,
+  });
+  return question;
+};
+
+/**
+ * A completed v2 `question` tool event whose answer allows the
+ * seeded request: same question text (not edited), answer carried in
+ * the result content exactly as the host's output-text format does
+ * (`answerFromOutputText`'s `"question"="answer"` needle).
+ */
+const accessAnswerEvent = (
+  sessionID: string,
+  question: string
+): {
+  tool: string;
+  sessionID: string;
+  id: string;
+  input: Record<string, unknown>;
+  status: string;
+  result: { content: string };
+} => ({
+  tool: 'question',
+  sessionID,
+  id: 'q-1',
+  input: {
+    questions: [{ question, header: 'External access ax1', options: [], multiple: false, custom: false }],
+  },
+  status: 'completed',
+  result: {
+    content: `User has answered your questions: "${question}"="Allow for this session". You can now continue with the user's answers in mind.`,
+  },
+});
+
+test('on a v2 host reads pass under readPolicy allow and are gated like writes under readPolicy gate (FR-082)', async () => {
+  await withCleanAccessEnv(async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'supervisor-v2-access-'));
+    fs.mkdirSync(path.join(dir, '.opencode', 'supervisor'), { recursive: true });
+    const captured = captureConsole();
+    try {
+      // readPolicy allow (the default): the v2 core would allow the
+      // read (its permissive external_directory default), and so does
+      // the supervisor's gate — the read passes (FR-082).
+      const allow = await startV2AccessPlugin(dir, { externalAccess: { enabled: true } });
+      try {
+        const before = allow.toolHooks.get('execute.before');
+        assert.ok(typeof before === 'function', 'the v2 security wiring registered execute.before');
+        await before({ tool: 'read', sessionID: 'v2-read-allow', id: 'call-1', input: { filePath: '/data/shared/in.json' } });
+        assert.equal(allow.hostPermissionConsulted, false, 'the supervisor decided without the host permission surface');
+      } finally {
+        await allow.cleanup();
+      }
+      // readPolicy gate: the same read is blocked by the supervisor
+      // alone, with the request_access remedy in the reason (FR-082).
+      const gate = await startV2AccessPlugin(dir, { externalAccess: { enabled: true, readPolicy: 'gate' } });
+      try {
+        const before = gate.toolHooks.get('execute.before');
+        assert.ok(typeof before === 'function', 'the v2 security wiring registered execute.before');
+        await assert.rejects(
+          before({ tool: 'read', sessionID: 'v2-read-gate', id: 'call-2', input: { filePath: '/data/shared/in.json' } }),
+          (error: Error) =>
+            /Tool 'read' blocked by external-access supervision: read access to \/data\/shared\/in\.json outside the project root/.test(
+              error.message
+            ) && /request_access/.test(error.message)
+        );
+        assert.equal(gate.hostPermissionConsulted, false, 'the supervisor decided without the host permission surface');
+      } finally {
+        await gate.cleanup();
+      }
+    } finally {
+      captured.restore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('on a v2 host externalAccess resolves through the environment, project file, plugin options, and global file tiers in order (FR-088)', async () => {
+  await withCleanAccessEnv(async (xdg) => {
+    const globalDir = path.join(xdg, 'opencode', 'supervisor');
+    fs.mkdirSync(globalDir, { recursive: true });
+    fs.writeFileSync(path.join(globalDir, 'config.json'), JSON.stringify({ externalAccess: { enabled: true } }));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'supervisor-v2-access-'));
+    fs.mkdirSync(path.join(dir, '.opencode', 'supervisor'), { recursive: true });
+    const projectConfigPath = path.join(dir, '.opencode', 'supervisor', 'config.json');
+    const captured = captureConsole();
+    const startAndWrite = async (config: Record<string, unknown> | null, sessionID: string): Promise<'blocked' | 'passed'> => {
+      const v2 = await startV2AccessPlugin(dir, config);
+      try {
+        return await v2WriteOutcome(v2, sessionID);
+      } finally {
+        await v2.cleanup();
+      }
+    };
+    try {
+      // The global file tier alone enables the gate on v2 (FR-088).
+      assert.equal(await startAndWrite(null, 'v2-tier-global'), 'blocked');
+      // The project file outranks the global file: enabled false
+      // there keeps the gate off despite the global file.
+      fs.writeFileSync(projectConfigPath, JSON.stringify({ externalAccess: { enabled: false } }));
+      assert.equal(await startAndWrite(null, 'v2-tier-project'), 'passed');
+      // The plugin-options tier (ctx.options → server options) also
+      // outranks the global file.
+      fs.rmSync(projectConfigPath, { force: true });
+      assert.equal(await startAndWrite({ externalAccess: { enabled: false } }, 'v2-tier-options'), 'passed');
+      // The project file outranks the plugin options.
+      fs.writeFileSync(projectConfigPath, JSON.stringify({ externalAccess: { enabled: true } }));
+      assert.equal(await startAndWrite({ externalAccess: { enabled: false } }, 'v2-tier-order'), 'blocked');
+      // The environment outranks the project file.
+      fs.writeFileSync(projectConfigPath, JSON.stringify({ externalAccess: { enabled: false } }));
+      process.env.OPENCODE_SUPERVISOR_EXTERNAL_ACCESS = 'true';
+      assert.equal(await startAndWrite(null, 'v2-tier-env'), 'blocked');
+      delete process.env.OPENCODE_SUPERVISOR_EXTERNAL_ACCESS;
+      // readPolicy resolves through the same tiers: 'gate' through
+      // the options tier makes an external read gated.
+      fs.writeFileSync(projectConfigPath, JSON.stringify({ externalAccess: { enabled: true } }));
+      const v2 = await startV2AccessPlugin(dir, { externalAccess: { readPolicy: 'gate' } });
+      try {
+        const before = v2.toolHooks.get('execute.before');
+        assert.ok(typeof before === 'function', 'the v2 security wiring registered execute.before');
+        await assert.rejects(
+          before({ tool: 'read', sessionID: 'v2-tier-read', id: 'call-2', input: { filePath: '/data/shared/in.json' } }),
+          /read access to \/data\/shared\/in\.json/
+        );
+      } finally {
+        await v2.cleanup();
+      }
+    } finally {
+      captured.restore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('on a v2 host a wrong-typed externalAccess value rejects the file tier, leaving the gate off with one warning (FR-088)', async () => {
+  await withCleanAccessEnv(async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'supervisor-v2-access-'));
+    fs.mkdirSync(path.join(dir, '.opencode', 'supervisor'), { recursive: true });
+    const projectConfigPath = path.join(dir, '.opencode', 'supervisor', 'config.json');
+    const captured = captureConsole();
+    const startAndWrite = async (sessionID: string): Promise<'blocked' | 'passed'> => {
+      const v2 = await startV2AccessPlugin(dir, null);
+      try {
+        return await v2WriteOutcome(v2, sessionID);
+      } finally {
+        await v2.cleanup();
+      }
+    };
+    try {
+      // Sanity: a well-typed project file enables the gate.
+      fs.writeFileSync(projectConfigPath, JSON.stringify({ externalAccess: { enabled: true } }));
+      assert.equal(await startAndWrite('v2-wrong-type-valid'), 'blocked');
+      // FR-088: a wrong-typed value rejects the whole file tier — the
+      // gate falls back to its default (off), so the write passes
+      // instead of failing closed on the bad value.
+      fs.writeFileSync(projectConfigPath, JSON.stringify({ externalAccess: { enabled: 'yes' } }));
+      assert.equal(await startAndWrite('v2-wrong-type'), 'passed');
+      const rejections = captured.lines.filter((line) => line.includes('project supervisor config file ignored'));
+      assert.equal(rejections.length, 1, 'one bootstrap warning names the rejected tier');
+      assert.match(rejections[0] ?? '', /"externalAccess\.enabled" must be a boolean/);
+    } finally {
+      captured.restore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('on a v2 host a locked global gate ignores every lower tier turning it off, with bootstrap warnings (FR-088)', async () => {
+  await withCleanAccessEnv(async (xdg) => {
+    const globalDir = path.join(xdg, 'opencode', 'supervisor');
+    fs.mkdirSync(globalDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(globalDir, 'config.json'),
+      JSON.stringify({ lockGuards: true, externalAccess: { enabled: true, readPolicy: 'gate' } })
+    );
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'supervisor-v2-access-'));
+    fs.mkdirSync(path.join(dir, '.opencode', 'supervisor'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.opencode', 'supervisor', 'config.json'),
+      JSON.stringify({ externalAccess: { enabled: false } })
+    );
+    process.env.OPENCODE_SUPERVISOR_EXTERNAL_ACCESS = 'false';
+    process.env.OPENCODE_SUPERVISOR_EXTERNAL_ACCESS_READ_POLICY = 'allow';
+    const captured = captureConsole();
+    try {
+      // Every tier above the global file tries to disable the gate or
+      // relax the read policy; the lock ignores them all (FR-088).
+      const v2 = await startV2AccessPlugin(dir, { externalAccess: { enabled: false, readPolicy: 'allow' } });
+      try {
+        const before = v2.toolHooks.get('execute.before');
+        assert.ok(typeof before === 'function', 'the v2 security wiring registered execute.before');
+        await assert.rejects(
+          before({ tool: 'write', sessionID: 'v2-locked', id: 'call-1', input: { filePath: '/data/shared/out.json', content: '{}' } }),
+          /write access to \/data\/shared\/out\.json outside the project root/
+        );
+        await assert.rejects(
+          before({ tool: 'read', sessionID: 'v2-locked', id: 'call-2', input: { filePath: '/data/shared/in.json' } }),
+          /read access to \/data\/shared\/in\.json/
+        );
+        assert.equal(v2.hostPermissionConsulted, false, 'the supervisor decided without the host permission surface');
+      } finally {
+        await v2.cleanup();
+      }
+      // Each ignored tier warns — on v2 the bootstrap warnings reach
+      // the engineer through the console log channel.
+      const warnings = captured.lines.filter((line) => line.includes('ignored because the global config sets lockGuards: true'));
+      assert.ok(
+        warnings.some((line) => line.includes('project supervisor config file sets externalAccess.enabled: false')),
+        'the project tier warns'
+      );
+      assert.ok(
+        warnings.some((line) => line.includes('plugin options supervisor config sets externalAccess.enabled: false')),
+        'the options tier warns about enabled'
+      );
+      assert.ok(
+        warnings.some((line) => line.includes('plugin options supervisor config sets externalAccess.readPolicy: "allow"')),
+        'the options tier warns about readPolicy'
+      );
+      assert.ok(
+        warnings.some((line) => line.includes('environment sets OPENCODE_SUPERVISOR_EXTERNAL_ACCESS=false')),
+        'the environment warns about enabled'
+      );
+      assert.ok(
+        warnings.some((line) => line.includes('environment sets OPENCODE_SUPERVISOR_EXTERNAL_ACCESS_READ_POLICY=allow')),
+        'the environment warns about readPolicy'
+      );
+    } finally {
+      captured.restore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('on a v2 host repair-only mode runs none of the external-access machinery, even configured enabled (FR-089)', async () => {
+  await withCleanAccessEnv(async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'supervisor-v2-access-'));
+    const supervisorDir = path.join(dir, '.opencode', 'supervisor');
+    fs.mkdirSync(supervisorDir, { recursive: true });
+    // A grants file that would fail closed if read: the external
+    // write passing proves repair-only never consulted it (FR-089).
+    fs.writeFileSync(path.join(supervisorDir, 'external-access.json'), '[{"path": "/data/shared", "mode": "read-write"');
+    const captured = captureConsole();
+    try {
+      const v2 = await startV2AccessPlugin(dir, { mode: 'repair-only', externalAccess: { enabled: true } });
+      try {
+        const before = v2.toolHooks.get('execute.before');
+        assert.ok(typeof before === 'function', 'the v2 arg-repair wiring registered execute.before');
+        await before({ tool: 'write', sessionID: 'v2-repair', id: 'call-1', input: { filePath: '/data/shared/out.json', content: '{}' } });
+        // No console tools registered at all — request_access among
+        // them: repair-only strips the whole tool map (FR-089).
+        assert.equal(v2.toolTransform(), null, 'repair-only registers no console tools');
+        // Question calls are unobserved: even a pending request and
+        // an allowing answer mint nothing and append no note.
+        const question = seedAccessRequest('v2-repair');
+        const after = v2.toolHooks.get('execute.after');
+        assert.ok(typeof after === 'function', 'the v2 wiring registered execute.after');
+        const event = accessAnswerEvent('v2-repair', question);
+        const originalContent = event.result.content;
+        await after(event);
+        assert.equal(event.result.content, originalContent, 'no grant note appended to the tool output');
+        const state = sessionState.get('v2-repair');
+        assert.equal(state.externalGrants.length, 0, 'no grant minted');
+        assert.equal(state.pendingAccessRequests.length, 1, 'the request stays pending');
+        // The context hook captures standing only — no memo renders
+        // in repair-only (FR-089).
+        const messages: Array<{ role: string; content: Array<{ type: string; text: string }> }> = [];
+        await v2.sessionHooks.get('context')!({
+          sessionID: 'v2-repair',
+          agent: 'build',
+          model: { providerID: 'anthropic', id: 'claude-sonnet-4-5-20250929' },
+          messages,
+        });
+        assert.equal(messages.length, 0, 'no memo pushed in repair-only');
+        assert.equal(captured.lines.some((line) => /external-access/.test(line)), false, 'no external-access machinery ran');
+        assert.equal(v2.hostPermissionConsulted, false, 'the host permission surface stayed untouched');
+      } finally {
+        await v2.cleanup();
+      }
+    } finally {
+      captured.restore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('on a v2 host with the gate off the grants file stays unread, the memo carries no section, and question calls are unobserved (FR-089)', async () => {
+  await withCleanAccessEnv(async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'supervisor-v2-access-'));
+    const supervisorDir = path.join(dir, '.opencode', 'supervisor');
+    fs.mkdirSync(supervisorDir, { recursive: true });
+    // The grants file is corrupt: had the disabled gate read it, the
+    // write would fail closed on the parse error — passing proves it
+    // was never read (FR-089).
+    fs.writeFileSync(path.join(supervisorDir, 'external-access.json'), '[{"path": "/data/shared", "mode": "read-write"');
+    const captured = captureConsole();
+    try {
+      // No externalAccess configuration anywhere — the default is off.
+      const v2 = await startV2AccessPlugin(dir, null);
+      try {
+        const before = v2.toolHooks.get('execute.before');
+        assert.ok(typeof before === 'function', 'the v2 security wiring registered execute.before');
+        await before({ tool: 'write', sessionID: 'v2-off-deep', id: 'call-1', input: { filePath: '/data/shared/out.json', content: '{}' } });
+        // A hand-crafted access-request answer mints nothing even
+        // with a pending request in place: question calls are not
+        // observed when the gate is off (FR-089).
+        const question = seedAccessRequest('v2-off-deep');
+        const after = v2.toolHooks.get('execute.after');
+        assert.ok(typeof after === 'function', 'the v2 wiring registered execute.after');
+        const event = accessAnswerEvent('v2-off-deep', question);
+        const originalContent = event.result.content;
+        await after(event);
+        assert.equal(event.result.content, originalContent, 'no grant note appended to the tool output');
+        const state = sessionState.get('v2-off-deep');
+        assert.equal(state.externalGrants.length, 0, 'no grant minted from the question');
+        assert.equal(state.pendingAccessRequests.length, 1, 'the request stays pending');
+        // The memo renders the session goal but never an External
+        // access section — even with a pending request to show.
+        await v2.sessionHooks.get('prompt')!({ sessionID: 'v2-off-deep', messageID: 'm-1', prompt: { text: 'Ship the feature' } });
+        const messages: Array<{ role: string; content: Array<{ type: string; text: string }> }> = [];
+        await v2.sessionHooks.get('context')!({
+          sessionID: 'v2-off-deep',
+          agent: 'build',
+          model: { providerID: 'anthropic', id: 'claude-sonnet-4-5-20250929' },
+          messages,
+        });
+        const memo = messages.map((entry) => entry.content.map((part) => part.text).join('')).join('');
+        assert.match(memo, /Session goal:/);
+        assert.doesNotMatch(memo, /External access/);
+        assert.equal(captured.lines.some((line) => /external-access/.test(line)), false, 'the disabled gate touches nothing');
+        assert.equal(v2.hostPermissionConsulted, false, 'the host permission surface stayed untouched');
+      } finally {
+        await v2.cleanup();
+      }
+    } finally {
+      captured.restore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
