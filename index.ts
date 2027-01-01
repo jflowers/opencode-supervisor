@@ -800,6 +800,41 @@ const v2DegradationRecords: AgentReport[] = [];
 let hostRuntime: 'v1' | 'v2' = 'v1';
 
 /**
+ * The identity line's auditor label when no auditor model resolved
+ * (FR-055): a failed host lookup reads as pending on v1 and as
+ * unavailable on v2, where the lookup can never succeed.
+ *
+ * @param lookupFailed Whether the derived host-model lookup failed.
+ * @returns The label that stands in for the auditor model.
+ */
+const missingAuditorLabel = (lookupFailed: boolean): string => {
+  if (!lookupFailed) {
+    return 'none — LLM audit disabled';
+  }
+  return hostRuntime === 'v2' ? 'unavailable on v2 — set auditorModel' : 'pending host lookup';
+};
+
+/**
+ * The warning logged when no auditor model resolved: a failed host
+ * lookup promises a retry on v1, names the missing config domain on
+ * v2, and an authoritative absence says no model is configured.
+ *
+ * @param lookupFailed Whether the derived host-model lookup failed.
+ * @returns The warning text.
+ */
+const missingAuditorWarning = (lookupFailed: boolean): string => {
+  if (!lookupFailed) {
+    return 'LLM peer audit disabled: no auditor model configured (deterministic invariants remain active)';
+  }
+  // Review round 2 (MEDIUM): on v2 the failure is permanent — the
+  // plugin context has no config domain — so the wording must not
+  // promise the v1 retry that can never succeed.
+  return hostRuntime === 'v2'
+    ? 'LLM peer audit disabled: the OpenCode v2 plugin context has no config domain, so the host model lookup cannot succeed — set auditorModel to enable it (deterministic invariants remain active)'
+    : 'LLM peer audit disabled: host model lookup failed — will retry on the next event (deterministic invariants remain active)';
+};
+
+/**
  * Session-state accessor (design D4). `get` initializes the session's
  * entry on first access (get/init) and returns the live object — array
  * and Set mutations write through. Fresh state is seeded with the
@@ -2577,12 +2612,7 @@ const server = async (input: PluginInput, options?: PluginOptions): Promise<Hook
       }
       logger.info(
         `v${PLUGIN_VERSION} loaded (mode: ${config.mode}, auditor: ${
-          config.auditorModel ??
-          (derivedLookupFailed
-            ? hostRuntime === 'v2'
-              ? 'unavailable on v2 — set auditorModel'
-              : 'pending host lookup'
-            : 'none — LLM audit disabled')
+          config.auditorModel ?? missingAuditorLabel(derivedLookupFailed)
         }, variant: ${config.auditorVariant ?? 'unset'}${
           directives.length > 0
             ? `, directives: ${directives.length} [${describeDirectiveSources(directives, parsedFiles.directives)}]`
@@ -2605,18 +2635,7 @@ const server = async (input: PluginInput, options?: PluginOptions): Promise<Hook
       // Review round 1 (MEDIUM): distinguish a failed host lookup
       // (retrying, the frozen 'none' was premature) from an
       // authoritative absence, so the log states which it is.
-      if (derivedLookupFailed) {
-        // Review round 2 (MEDIUM): on v2 the failure is permanent — the
-        // plugin context has no config domain — so the wording must not
-        // promise the v1 retry that can never succeed.
-        logger.warn(
-          hostRuntime === 'v2'
-            ? 'LLM peer audit disabled: the OpenCode v2 plugin context has no config domain, so the host model lookup cannot succeed — set auditorModel to enable it (deterministic invariants remain active)'
-            : 'LLM peer audit disabled: host model lookup failed — will retry on the next event (deterministic invariants remain active)'
-        );
-      } else {
-        logger.warn('LLM peer audit disabled: no auditor model configured (deterministic invariants remain active)');
-      }
+      logger.warn(missingAuditorWarning(derivedLookupFailed));
     } else if (logIdentityState.identitySaidNoModel) {
       // Review round 1 (MEDIUM): a late-resolving model (the FR-058
       // retry path) must not leave the frozen 'none' as the last
