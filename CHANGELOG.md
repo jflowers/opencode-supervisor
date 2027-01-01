@@ -40,6 +40,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   inactive — an inactive guard is recorded as a console report that
   report-flood eviction cannot drop, plus a load-time log entry —
   and a registered guard whose check throws fails closed (FR-124).
+  Diagnostics differ on v2: the v2 plugin context exposes no
+  logging API, so every plugin diagnostic — including the
+  load-time degradation entries — falls back to the server
+  process's console under the same `opencode-supervisor` service
+  tag, still fire-and-forget (FR-124; README Section 7). The v2
+  plugin context also has no config domain: the derived
+  host-model tier never resolves there, so with no `auditorModel`
+  set, v2 runs the deterministic invariants only — the identity
+  log and its warning say so in v2-specific wording rather than
+  promising a v1-style retry (FR-124; README Section 9).
   Per-session data (goal, agent, command, parentID) comes from
   session events on v2, never from `ctx.location`, which is per
   plugin instance (FR-132). A load's degradation records live

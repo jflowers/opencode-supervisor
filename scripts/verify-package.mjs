@@ -19,14 +19,21 @@ const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
 // fork the dual-runtime contract, so both export keys name index.ts.
 if (pkg.exports?.['.'] !== './index.ts') fail("exports['.'] must be ./index.ts");
 if (pkg.exports?.['./server'] !== './index.ts') fail("exports['./server'] must be ./index.ts");
-if (typeof pkg.engines?.opencode !== 'string') fail('engines.opencode must declare the supported opencode range');
+if (
+  typeof pkg.engines?.opencode !== 'string' ||
+  !/\S/.test(pkg.engines.opencode) ||
+  !/(?:>=|<=|>|<|\^|~|=|\d)/.test(pkg.engines.opencode)
+) fail('engines.opencode must declare the supported opencode range');
 // Both SDK entries (FR-125): the v2 SDK is an exact-pinned runtime
 // dependency — a range or tag could resolve a `Plugin.define` shape the
 // build was never tested against — and the v1 SDK stays a peer on the
-// host. Prerelease pins stay valid; only floating spellings fail.
+// host. The pin must be a complete major.minor.patch (prerelease and
+// build metadata allowed): partial spellings like '2', '2.7' or '2.x'
+// are ranges in npm's eyes — the exact drift this gate blocks (review
+// round 2).
 const v2Sdk = pkg.dependencies?.['@opencode/plugin'];
 if (typeof v2Sdk !== 'string' || v2Sdk.length === 0) fail('@opencode/plugin must be a dependency for the v2 export (FR-125)');
-if (!/^\d/.test(v2Sdk) || /[\^~><|*\s]/.test(v2Sdk)) fail(`@opencode/plugin must be an exact version, not a range or tag: '${v2Sdk}' (FR-125)`);
+if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(v2Sdk)) fail(`@opencode/plugin must be an exact version, not a range or tag: '${v2Sdk}' (FR-125)`);
 if (!pkg.peerDependencies?.['@opencode-ai/plugin']) fail('@opencode-ai/plugin must stay in peerDependencies for the v1 host (FR-125)');
 if (pkg.dependencies?.['@opencode-ai/plugin']) fail('@opencode-ai/plugin belongs in peerDependencies, not dependencies');
 

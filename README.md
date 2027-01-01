@@ -979,7 +979,7 @@ when unset, the side-session prompt omits it.
 
 | Knob | Environment variable | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `auditorModel` | `OPENCODE_SUPERVISOR_MODEL` | *(none — derived from the OpenCode `small_model`/`model`)* | The provider and model slug for the auditor side session. Format: `<provider>/<model-id>` (for example, `openai/o3-mini` or `anthropic/claude-3-7-sonnet`). |
+| `auditorModel` | `OPENCODE_SUPERVISOR_MODEL` | *(none — on v1 derived from the OpenCode `small_model`/`model`; on v2 the plugin context has no config domain, so the tier never resolves and the LLM audit stays off until this is set; Section 9)* | The provider and model slug for the auditor side session. Format: `<provider>/<model-id>` (for example, `openai/o3-mini` or `anthropic/claude-3-7-sonnet`). |
 | `auditorVariant` | `OPENCODE_SUPERVISOR_VARIANT` | *(unset — omitted)* | The reasoning effort passed to the auditor model. Allowed values: `minimal`, `low`, `medium`, `high`, `default`. Omitted from the side-session prompt when unset. |
 | `maxRegenerations` | `OPENCODE_SUPERVISOR_MAX_REGENERATIONS` | `2` | The maximum number of interventions per session — delivered critiques and severe interrupts share this bound. Past the bound, critiques (severe included) are recorded without delivery or interrupt. |
 | `stripMode` | `OPENCODE_SUPERVISOR_STRIP_MODE` | `code_and_math` | Controls how `stripNarrative()` filters the Chain-of-Thought before the audit. See Section 7.1 below. |
@@ -1019,6 +1019,10 @@ values fall through to the next precedence tier.
 All plugin diagnostics go to the OpenCode server log (service tag
 `opencode-supervisor`) through the `/log` endpoint — never to
 stdout/stderr, so `[supervisor]` lines cannot corrupt the TUI.
+The one exception is OpenCode v2, whose plugin context exposes no
+logging API: there every plugin diagnostic — including the
+load-time degradation entries — falls back to the server
+process's console under the same service tag (Section 9).
 Delivery is fire-and-forget (a server listener that is not up yet
 absorbs the loss), repeated warn/error entries dedupe per message
 (dedupe memory is bounded — 512 entries — so when the cap fills and
@@ -1192,7 +1196,16 @@ cp skills/reasoning-auditor/skill.md ~/.config/opencode/skills/reasoning-auditor
   memo or console notice, a security guard that cannot register on
   any v2 path is recorded as a persistent inactive-guard console
   report, and a registered guard whose check throws fails closed
-  (FR-124).
+  (FR-124). v2 also exposes no plugin logging API, so on v2 every
+  plugin diagnostic — including the load-time degradation entries —
+  falls back to the server process's console under the
+  `opencode-supervisor` service tag (Section 7). v2's plugin context
+  has no config domain either, so the supervisor cannot read the
+  host's `small_model` or `model`: the derived-auditor tier never
+  resolves there, and with no explicit `auditorModel` the LLM peer
+  audit stays off — the deterministic invariants keep running, and the
+  identity log and its warning say so in v2-specific wording instead
+  of promising a v1-style retry (Section 7).
 - OpenCode 1.19.0 discards `experimental.chat.system.transform` payload
   mutations — the request is built from the pre-hook system array, so
   the original system-prompt memo delivery never reached the model
@@ -1283,7 +1296,9 @@ cp skills/reasoning-auditor/skill.md ~/.config/opencode/skills/reasoning-auditor
 ### 9.1 Troubleshooting
 
 Diagnostics go to the OpenCode server log under the
-`opencode-supervisor` service tag, not the TUI.
+`opencode-supervisor` service tag, not the TUI — on v2, which has
+no plugin logging API, they fall back to the server process's
+console under the same tag (Section 7).
 
 **The run stopped, and the last message is an `<invoke ...>`
 block.** The model wrote a tool call as text instead of making it

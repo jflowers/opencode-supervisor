@@ -16,12 +16,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import plugin, {
+  logIdentityState,
   sessionState,
   sharedSupervisorState,
   translateV2Messages,
   v2ContextToStanding,
   v2EventToV1Event,
   v2PromptToV1Calls,
+  windowV2SessionMessages,
 } from '../index.ts';
 import { withCleanSupervisorEnv } from './mocks.ts';
 
@@ -128,6 +130,31 @@ test('translateV2Messages drops v2 turn-boundary markers (FR-128)', () => {
   assert.equal(views[1].info.role, 'assistant');
   assert.equal(views[1].info.modelID, 'mock-model');
   assert.equal(views[1].parts[0].type, 'text');
+});
+
+test('windowV2SessionMessages windows after the marker filter (FR-095, review round 2)', () => {
+  // v1's limit N meant the LAST N REAL messages: a marker never counts
+  // toward the window, or a trailing marker would shrink it below N.
+  const raw = [
+    { id: 'm-1', type: 'user', text: 'check the environment' },
+    { id: 'm-2', type: 'idle', outcome: 'succeeded' },
+    { id: 'm-3', type: 'assistant', model: { id: 'mock-model', providerID: 'mockllm' }, content: [{ type: 'text', text: 'done' }] },
+    { id: 'm-4', type: 'idle', outcome: 'succeeded' },
+  ];
+  const one = windowV2SessionMessages(raw, 1, 's-1');
+  assert.equal(one.length, 1);
+  assert.equal(one[0].info.role, 'assistant');
+  assert.equal(one[0].info.modelID, 'mock-model');
+  // limit 0 means none: slice(-0) would be the whole list — the exact
+  // inversion src/plugin-injected.ts's takeMostRecent guard documents.
+  assert.deepEqual(windowV2SessionMessages(raw, 0, 's-1'), []);
+  // No limit means every real message, in order.
+  const all = windowV2SessionMessages(raw, undefined, 's-1');
+  assert.equal(all.length, 2);
+  assert.equal(all[0].info.role, 'user');
+  assert.equal(all[1].info.role, 'assistant');
+  // Non-array input degrades to empty, as translateV2Messages does.
+  assert.deepEqual(windowV2SessionMessages(null, 1, 's-1'), []);
 });
 
 // ── Wiring: session events source every per-session field (FR-132) ──
@@ -357,6 +384,64 @@ test('FR-132: the plugin\'s own side sessions are suppressed on v2', async () =>
     } finally {
       sharedSupervisorState().sideSessionIds.delete('aud-1');
       await cleanup();
+    }
+  });
+});
+
+test('FR-124: v2 operator wording says the auditor lookup is unavailable, not pending (fix-loop iteration 3)', async () => {
+  await withCleanSupervisorEnv(async () => {
+    // The facade's config.get always rejects on v2, so a v2 load with
+    // no auditorModel must log v2-specific wording. hostRuntime is
+    // assigned AFTER setup()'s delegated server() call — this test
+    // drives the real entry order, so an entry-order clobber falls
+    // back to the v1 wording and fails here.
+    const infos: string[] = [];
+    const warns: string[] = [];
+    const originalLog = console.log;
+    const originalWarn = console.warn;
+    console.log = (...args: unknown[]) => {
+      infos.push(args.map(String).join(' '));
+    };
+    console.warn = (...args: unknown[]) => {
+      warns.push(args.map(String).join(' '));
+    };
+    try {
+      logIdentityState.identityLogged = false;
+      logIdentityState.identitySaidNoModel = false;
+      const { cleanup, sessionHooks } = await startV2Plugin('/v2-plugin-instance-dir');
+      try {
+        // First hook: config resolution runs, the identity line logs,
+        // and the derived-lookup warning follows it.
+        await sessionHooks.get('context')!({
+          sessionID: 's-wording',
+          agent: 'build',
+          model: { providerID: 'anthropic', id: 'claude-sonnet-4-5-20250929' },
+          messages: [],
+        });
+        const infoText = infos.join('\n');
+        assert.ok(
+          infoText.includes('unavailable on v2 — set auditorModel'),
+          `identity line must carry the v2 wording: ${infoText}`
+        );
+        assert.ok(
+          !infoText.includes('pending host lookup'),
+          `identity line must not promise a v1 host lookup: ${infoText}`
+        );
+        const warnText = warns.join('\n');
+        assert.ok(
+          warnText.includes('the OpenCode v2 plugin context has no config domain'),
+          `warning must name the permanent failure: ${warnText}`
+        );
+        assert.ok(
+          !warnText.includes('will retry on the next event'),
+          `warning must not promise a retry that cannot succeed: ${warnText}`
+        );
+      } finally {
+        await cleanup();
+      }
+    } finally {
+      console.log = originalLog;
+      console.warn = originalWarn;
     }
   });
 });
