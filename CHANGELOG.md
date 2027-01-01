@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.16.3] - 2026-12-31
+
 ### Added
 
 - CI reports code risk with Gaze. The Bun test run now writes lcov
@@ -53,8 +55,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Orphaned convention packs removed from disk. `.opencode/uf/packs/` still
   contained `go.md`, `go-custom.md`, `python.md`, and `python-custom.md`
   after the pack-list trim in `AGENTS.md`; directory auto-discovery loaded
-  them despite the Zero-waste rule. Disk now matches the documented 13-pack
-  inventory (Closes #145).
+  them despite the Zero-waste rule (#145).
 - The audit and repair side-session timeouts now hold the event loop
   open until they fire. Both timers were unref'd, so with a hung prompt
   transport and nothing else pending, the loop drained before the
