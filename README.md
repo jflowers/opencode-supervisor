@@ -72,7 +72,8 @@ plan steps that contradict earlier constraints.
 
 ## 3. Quickstart
 
-Requires OpenCode **1.19.0** or later.
+Requires OpenCode **v1 >=1.18.29** or **v2 >=2.7.0 <3.0.0** — one
+package serves both runtimes (Section 9).
 
 ### 3.1 Install for yourself
 
@@ -138,6 +139,9 @@ Then point OpenCode at the checkout:
 Local paths skip OpenCode's version check and pick up changes on
 restart. Run the tests with `bun test` (Node 22.18+:
 `npm run test:node`) and the typecheck with `bun run typecheck`.
+`npm run check:bun-usage` fails on any `Bun.` global or `bun:`
+import in `index.ts` and `src/` (FR-131), keeping the sources
+portable across both supported OpenCode runtimes.
 Prefer no middleware? See [Section 8](#8-middleware-or-skill).
 
 ### 3.5 Releasing
@@ -157,8 +161,9 @@ The Publish workflow (`.github/workflows/publish.yml`) calls the shared
 npm pipeline in [`jflowers/ship`](https://github.com/jflowers/ship). It
 checks the tag (semver, new, CI green on `main`, unreleased commits) and
 creates it, sets `package.json`'s version from the tag, runs the
-typecheck, both test suites and the package check, publishes with
-provenance, and creates the GitHub release with generated notes. A version
+typecheck, the Bun-only-API check, both test suites and the package
+check, publishes with provenance, and creates the GitHub release with
+generated notes. A version
 already on npm is skipped, so re-running a release is safe. It authenticates through npm trusted
 publishing, so no npm token exists. A new version can take a couple of
 minutes to appear on the registry; an install in that window fails
@@ -391,10 +396,13 @@ the earlier `system.transform` delivery was dropped by that build
 
 ### 4.4 Hook Map
 
-The plugin entry (`index.ts`) default-exports a `PluginModule`
-(`{ id, server }`, id `opencode-supervisor`); `server(input, options)`
-returns this hook map (options carry engineer directives through
-tuple registration — Section 6):
+The plugin entry (`index.ts`) default-exports one dual-runtime
+module — `{ ...Plugin.define({ id, setup }), server }`, id
+`opencode-supervisor` — so a v1 host calls `server(input, options)`
+and receives this hook map, while a v2 host calls `setup(ctx)` and
+receives the same behaviors wired through `ctx` (Section 9).
+Options carry engineer directives through tuple registration
+(Section 6):
 
 | Hook | Purpose |
 | :--- | :--- |
@@ -476,12 +484,14 @@ with:
 
 ### 4.6 External Access
 
-OpenCode's `external_directory` permission is all or nothing: its
-ask prompt has no read-versus-write choice, and an approved path
-inherits the workspace's `edit: allow`, so approving access grants
-write too. With `externalAccess.enabled`, the supervisor becomes a
-mode-aware gate for tool calls that reach outside the project root
-(off by default — nothing changes until you opt in):
+OpenCode v1's `external_directory` permission is all or nothing:
+its ask prompt has no read-versus-write choice, and an approved
+path inherits the workspace's `edit: allow`, so approving access
+grants write too. OpenCode v2 flips the default: paths outside the
+project are allowed with no core ask at all. With
+`externalAccess.enabled`, the supervisor becomes a mode-aware gate
+for tool calls that reach outside the project root (off by default
+— nothing changes until you opt in, on either host):
 
 - **Detection** is lexical, over operational arguments (bash
   `command` and `workdir`; other tools' arguments minus write/edit
@@ -495,10 +505,11 @@ mode-aware gate for tool calls that reach outside the project root
   that touch no file (`question`, `task`, `todowrite`, `webfetch`,
   `websearch`, the console tools) are never gated.
 - **Gate**: an external write with no covering grant is blocked
-  after the protected-state check and before approve gates; the
-  reason names the path, the class, `request_access`, and the
-  grants-file record to add. Reads pass under `readPolicy: "allow"`
-  (default); `"gate"` gates them too.
+  after the protected-state check, before approve gates, and before
+  the host's own `external_directory` decision — no host setting
+  bypasses an enabled gate. The reason names the path, the class,
+  `request_access`, and the grants-file record to add. Reads pass
+  under `readPolicy: "allow"` (default); `"gate"` gates them too.
 - **Asking**: the agent calls `request_access` with `path`, `mode`
   (`read` or `read-write`), and `justification`. It grants nothing:
   it returns the exact `question` tool arguments to relay — worded by
@@ -531,9 +542,13 @@ The agent cannot grant itself access: grants come only from the
 file or from your answer to a question (tool output produced by the
 host). Pair the gate with `"external_directory": "allow"` in
 `opencode.json` so the supervisor is the single interactive gate
-(otherwise core asks too). The memo shows the session's grants and
-pending requests; every request, mint, denial, and spent once grant
-is logged.
+(v1 core otherwise asks too; v2 never asks). The gate is opt-in on
+both hosts and independent of the host's setting: with
+`enabled: false` — the default — nothing is gated, even on v2 where
+the host permits the path, and an enabled gate blocks uncovered
+external writes regardless of what the host would allow (FR-082).
+The memo shows the session's grants and pending requests; every
+request, mint, denial, and spent once grant is logged.
 
 ```json
 { "externalAccess": { "enabled": true, "readPolicy": "allow" } }
@@ -1145,10 +1160,39 @@ cp skills/reasoning-auditor/skill.md ~/.config/opencode/skills/reasoning-auditor
 
 ## 9. Limitations and Compatibility
 
-- Tested against OpenCode **1.19.0** and `@opencode-ai/plugin`
-  **^1.19.4**. The memo uses the experimental
+- Supported OpenCode versions: **v1 >=1.18.29** and **v2 >=2.7.0 <3.0.0**
+  (`engines.opencode`). 1.18.29 is the first v1 release that supports
+  the object-entry `server()` shape this package exports; the v2 floor
+  matches the exact-pinned v2 SDK (`@opencode/plugin` **2.7.0**,
+  FR-125). The v1 legs test against OpenCode **1.19.0** and
+  `@opencode-ai/plugin` **^1.19.4**; the `test-v2` CI leg loads the
+  same built package in a pinned OpenCode **2.7.0** binary and
+  exercises its behavior (FR-127). The v1 memo uses the
   `experimental.chat.messages.transform` hook and degrades gracefully
-  (memo-less operation) when the hook is absent.
+  (memo-less operation) when the hook is absent; the v2 memo rides
+  `ctx.session.hook("context")`.
+- **On OpenCode v2**, `setup(ctx)` wires the same behaviors through
+  the v2 `ctx` API: `event` maps to `ctx.event.subscribe`,
+  `tool.execute.before`/`after` to `ctx.tool.hook`, the console
+  `tool` map to `ctx.tool.transform`, goal capture to
+  `ctx.session.hook("prompt")`, and the memo and session standing
+  to `ctx.session.hook("context")`. The `test-v2` CI leg exercises
+  each behavior on the pinned binary and fails when one diverges
+  from its v1 outcome: goal capture, audit pass, minor steering and
+  severe interrupts, the tool-guard block, tool-argument repair,
+  `repair-only` mode, the memo and agent console, the
+  external-access gate, and text tool-call recovery (FR-128).
+- **v2 host differences.** A v2 host permits paths outside the
+  project by default (v1 asks); the external-access gate stays
+  opt-in on both hosts, and an enabled gate blocks uncovered
+  external writes regardless of the host's setting (Section 4.6,
+  FR-082). A v2 `ctx` domain that is absent, mismatched, or throws
+  during `setup()` never interrupts the supervised session: a
+  convenience feature disables itself with a logged error and a
+  memo or console notice, a security guard that cannot register on
+  any v2 path is recorded as a persistent inactive-guard console
+  report, and a registered guard whose check throws fails closed
+  (FR-124).
 - OpenCode 1.19.0 discards `experimental.chat.system.transform` payload
   mutations — the request is built from the pre-hook system array, so
   the original system-prompt memo delivery never reached the model

@@ -32,6 +32,14 @@ function report(kind: AgentReport['kind'], text: string): AgentReport {
   return { kind, text, addedAt: '2026-10-25T00:00:00.000Z' };
 }
 
+/**
+ * A plugin-authored degradation record (FR-124) with a fixed timestamp —
+ * the reserved system slot the report cap never evicts.
+ */
+function systemReport(kind: AgentReport['kind'], text: string): AgentReport {
+  return { ...report(kind, text), system: true };
+}
+
 /** Event-hook input shape, for casting deliberately undeclared event payloads. */
 type EventHookInput = Parameters<NonNullable<Hooks['event']>>[0];
 
@@ -246,6 +254,81 @@ test('buildMemo bounds the Agent reports section by maxReports', () => {
   assert.ok(!memo.includes('- [note] first'));
   assert.ok(memo.includes('- [note] second'));
   assert.ok(memo.includes('- [note] third'));
+});
+
+// ── Reserved system slot (FR-124) ──
+
+test('addReport never evicts a system record under an agent-report flood (FR-124)', () => {
+  // GIVEN the tool-guard wiring could not register and its inactive-guard
+  // notice sits in the reserved system slot, and the agent floods the
+  // report storage well past the cap.
+  const guardNotice = systemReport(
+    'blocker',
+    'supervisor: the tool guard is inactive in this session (tool.execute.before wiring unavailable: host test)'
+  );
+  let reports: AgentReport[] = [guardNotice];
+  for (let i = 0; i < 12; i += 1) {
+    reports = addReport(reports, report('note', `flood ${i}`), 5);
+  }
+  // THEN the notice survives: system records sit outside FR-035's cap.
+  assert.equal(reports.filter((entry) => entry.system === true).length, 1);
+  assert.equal(reports[0].text, guardNotice.text);
+  // And FR-035's oldest-drop semantics still bound the agent records.
+  assert.deepEqual(
+    reports
+      .filter((entry) => entry.system !== true)
+      .map((entry) => entry.text),
+    ['flood 7', 'flood 8', 'flood 9', 'flood 10', 'flood 11']
+  );
+  // Pure: the seed array is untouched.
+  assert.equal(guardNotice.system, true);
+});
+
+test('addReport keeps a system record even when the agent report cap is zero (FR-124)', () => {
+  // FR-077's zero cap governs the agent's reports; the reserved slot is
+  // the plugin's own channel and must not lose the guard notice.
+  const next = addReport([systemReport('blocker', 'guard notice')], report('note', 'agent report'), 0);
+  assert.deepEqual(
+    next.map((entry) => [entry.text, entry.system ?? false]),
+    [['guard notice', true]]
+  );
+});
+
+test('renderReports always renders system records ahead of the capped agent entries (FR-124)', () => {
+  const guardNotice = systemReport('blocker', 'supervisor: the tool guard is inactive');
+  const flooded: AgentReport[] = [guardNotice];
+  for (let i = 0; i < 8; i += 1) {
+    flooded.push(report('note', `flood ${i}`));
+  }
+  const section = renderReports(flooded, 3);
+  assert.ok(section, 'the section renders');
+  assert.ok(section.includes('- [blocker] supervisor: the tool guard is inactive'));
+  assert.ok(section.includes('flood 7'));
+  assert.ok(!section.includes('flood 3'), 'older agent entries still cap out');
+  // System records render first, ahead of the capped agent entries.
+  assert.ok(section.indexOf('supervisor: the tool guard') < section.indexOf('flood 5'));
+});
+
+test('buildMemo carries the protected guard notice under a report flood (FR-124)', () => {
+  // The bounded memo repeats the notice (FR-124: it MAY repeat, never
+  // sole-carrier) — even with the render cap tighter than the flood.
+  const guardNotice = systemReport('blocker', 'supervisor: the tool guard is inactive in this session');
+  const agentReports: AgentReport[] = [guardNotice];
+  for (let i = 0; i < 10; i += 1) {
+    agentReports.push(report('note', `flood ${i}`));
+  }
+  const memo = buildMemo(
+    {
+      goal: 'ship the supervisor',
+      solvedItems: [],
+      critiques: [],
+      agentReports,
+    },
+    { maxSolvedItems: 5, maxCritiques: 3, maxReminders: 10, maxReports: 2 }
+  );
+  assert.ok(memo);
+  assert.ok(memo.includes('- [blocker] supervisor: the tool guard is inactive in this session'));
+  assert.ok(memo.includes('flood 9'), 'the most recent agent entries still render');
 });
 
 // ── Tool layer: report (FR-034, FR-035) ──

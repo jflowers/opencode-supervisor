@@ -9,8 +9,11 @@
  * and never enter audit prompts (design D8 trust boundary). This module
  * also owns the retention constants that decouple storage depth from the
  * memo's render caps (design D3), so `recall` can surface entries the
- * memo no longer shows. Pure module: no OpenCode imports, no I/O, no
- * clock — `addedAt` is injected by the hook layer.
+ * memo no longer shows, and the reserved system slot (FR-124): records
+ * the plugin itself authors — an inactive-guard notice — are
+ * eviction-protected, sitting outside FR-035's cap-and-oldest-drop
+ * semantics so a report flood cannot evict them. Pure module: no OpenCode
+ * imports, no I/O, no clock — `addedAt` is injected by the hook layer.
  */
 
 import { takeMostRecent, type CritiqueRecord, type SolvedItem } from './records.ts';
@@ -47,6 +50,16 @@ export interface AgentReport {
   text: string;
   /** ISO timestamp injected by the hook layer. */
   addedAt: string;
+  /**
+   * Reserved system slot (FR-124): present only on plugin-authored
+   * records — an inactive-guard notice from the v2 adapter's error
+   * boundaries. System records are eviction-protected: they sit
+   * outside FR-035's cap-and-oldest-drop semantics, so a flood of
+   * agent reports neither evicts nor displaces them. The agent's
+   * `report` tool cannot set this field — the hook layer builds its
+   * records from validated kind and text only.
+   */
+  system?: true;
 }
 
 /** Outcome of preparing raw report text for storage (FR-034). */
@@ -116,29 +129,42 @@ export function prepareAuditFocus(raw: string): PreparedAuditFocus {
  * Appends a report, keeping at most the `cap` most recent entries
  * (FR-035). Pure: returns the next array rather than mutating, so the
  * hook layer assigns the result back to session state. A cap of zero or
- * less stores nothing.
+ * less stores no agent-authored report. System records (FR-124) are
+ * kept outside the cap: they are never counted toward it and never
+ * dropped, so a flood of agent reports cannot evict an inactive-guard
+ * notice — the cap applies to the agent-authored records alone,
+ * preserving FR-035's oldest-drop semantics for them exactly.
  *
  * @param reports The session's current reports.
  * @param report The prepared report to append.
- * @param cap The maximum number of reports to store.
- * @returns The next bounded reports array.
+ * @param cap The maximum number of agent-authored reports to store.
+ * @returns The next bounded reports array, system records first.
  */
 export function addReport(reports: AgentReport[], report: AgentReport, cap: number): AgentReport[] {
-  return takeMostRecent([...reports, report], cap);
+  const system = reports.filter((entry) => entry.system === true);
+  const agentAuthored = reports.filter((entry) => entry.system !== true);
+  return [...system, ...takeMostRecent([...agentAuthored, report], cap)];
 }
 
 /**
  * Renders the memo's `Agent reports:` section (FR-036): each entry shows
- * its kind and text, bounded to the `cap` most recent reports. Null when
- * there is nothing to show, so the section appears only when it has
- * content — the memo omits it entirely for sessions without reports.
+ * its kind and text, bounded to the `cap` most recent agent-authored
+ * reports. System records (FR-124) always render — first, ahead of the
+ * capped agent entries — so a report flood cannot push an inactive-guard
+ * notice out of the memo either; the bounded memo repeats the notice, but
+ * the eviction-protected record and the load-time log entry remain its
+ * durable carriers. Null when there is nothing to show, so the section
+ * appears only when it has content — the memo omits it entirely for
+ * sessions without reports.
  *
  * @param reports The session's current reports.
- * @param cap The maximum number of reports to render.
+ * @param cap The maximum number of agent-authored reports to render.
  * @returns The section text, or null when empty (or the cap is zero or less).
  */
 export function renderReports(reports: AgentReport[], cap: number): string | null {
-  const shown = takeMostRecent(reports, cap);
+  const system = reports.filter((entry) => entry.system === true);
+  const agentAuthored = reports.filter((entry) => entry.system !== true);
+  const shown = [...system, ...takeMostRecent(agentAuthored, cap)];
   if (shown.length === 0) {
     return null;
   }

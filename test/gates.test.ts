@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Hooks, PluginInput } from '@opencode-ai/plugin';
-import plugin, { sessionState } from '../index.ts';
+import plugin, { boundedReadState, sessionState } from '../index.ts';
 import { completedReasoningPart, recordingPluginInput, silentClientSurface, silentPluginInput, toolContext, withCleanSupervisorEnv } from './mocks.ts';
 import {
   approvalMatches,
@@ -1204,6 +1204,148 @@ test('an oversized approvals file fails closed', async () => {
       );
       await hooks.dispose!();
     } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ── Bounded-read fallback (FR-131, task 4.2) ────────────────────────
+
+test('a non-regular file at the approvals path fails closed on the non-blocking open', async () => {
+  await withCleanSupervisorEnv(async () => {
+    const dir = makeDirectiveDir({
+      'gates.md': directiveFile('Deploys are gated.', { approve: [{ id: 'prod-deploy', tool: 'bash' }] }),
+    });
+    // A directory is openable but not a regular file: the fstat check
+    // (review round 3) must reject it on the flag branch, not read it.
+    fs.mkdirSync(path.join(dir, '.opencode', 'supervisor', 'approvals.json'));
+    try {
+      const hooks = await plugin.server(silentPluginInput(dir));
+      await assert.rejects(
+        dispatchToolBefore(hooks, 'gate-nonregular-1', 'bash', { command: 'deploy.sh' }),
+        (error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          assert.ok(message.includes('not a regular file'), message);
+          return true;
+        }
+      );
+      await hooks.dispose!();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('the bounded-read fallback keeps the read bound (FR-131)', async () => {
+  await withCleanSupervisorEnv(async () => {
+    const dir = makeDirectiveDir({
+      'gates.md': directiveFile('Deploys are gated.', { approve: [{ id: 'prod-deploy', tool: 'bash' }] }),
+    });
+    writeApprovals(dir, '[' + '"x",'.repeat(40000) + '"x"]');
+    // Force the probe's fallback branch (FR-131): this host's openSync
+    // accepts the flag, so the branch is otherwise unreachable here.
+    boundedReadState.forceOpenNonblocking = false;
+    try {
+      const hooks = await plugin.server(silentPluginInput(dir));
+      await assert.rejects(
+        dispatchToolBefore(hooks, 'gate-fallback-oversize-1', 'bash', { command: 'deploy.sh' }),
+        (error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          assert.ok(message.includes('exceeding'), message);
+          assert.ok(message.includes('read bound'), message);
+          return true;
+        }
+      );
+      await hooks.dispose!();
+    } finally {
+      boundedReadState.forceOpenNonblocking = null;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('the bounded-read fallback reports a non-regular file instead of reading it (FR-131)', async () => {
+  await withCleanSupervisorEnv(async () => {
+    const dir = makeDirectiveDir({
+      'gates.md': directiveFile('Deploys are gated.', { approve: [{ id: 'prod-deploy', tool: 'bash' }] }),
+    });
+    fs.mkdirSync(path.join(dir, '.opencode', 'supervisor', 'approvals.json'));
+    boundedReadState.forceOpenNonblocking = false;
+    try {
+      const hooks = await plugin.server(silentPluginInput(dir));
+      await assert.rejects(
+        dispatchToolBefore(hooks, 'gate-fallback-nonregular-1', 'bash', { command: 'deploy.sh' }),
+        (error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          assert.ok(message.includes('not a regular file'), message);
+          return true;
+        }
+      );
+      await hooks.dispose!();
+    } finally {
+      boundedReadState.forceOpenNonblocking = null;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('the bounded-read fallback keeps an absent file a state, not an error (FR-131)', async () => {
+  await withCleanSupervisorEnv(async () => {
+    const dir = makeDirectiveDir({
+      'gates.md': directiveFile('Deploys are gated.', { approve: [{ id: 'prod-deploy', tool: 'bash' }] }),
+    });
+    boundedReadState.forceOpenNonblocking = false;
+    try {
+      const hooks = await plugin.server(silentPluginInput(dir));
+      await assert.rejects(
+        dispatchToolBefore(hooks, 'gate-fallback-absent-1', 'bash', { command: 'deploy.sh' }),
+        (error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          // Unapproved, not unreadable: absence is the empty record set.
+          assert.ok(message.includes('engineer approval required'), message);
+          assert.ok(!message.includes('failed closed'), message);
+          return true;
+        }
+      );
+      await hooks.dispose!();
+    } finally {
+      boundedReadState.forceOpenNonblocking = null;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('a runtime whose openSync rejects the flag falls back mid-read and the probe remembers (FR-131)', async () => {
+  await withCleanSupervisorEnv(async () => {
+    const dir = makeDirectiveDir({
+      'gates.md': directiveFile('Deploys are gated.', { approve: [{ id: 'prod-deploy', tool: 'bash' }] }),
+    });
+    writeApprovals(dir, '[{"gate":"prod-deploy"}]');
+    // This test presumes a host whose openSync accepts the flag (the CI
+    // runtimes do): the patched open below plays the restricted v2
+    // runtime of the FR-131 scenario, rejecting the flagged open only.
+    const savedOpenNonblocking = boundedReadState.openNonblocking;
+    assert.equal(savedOpenNonblocking, true, 'probe starts optimistic on this host');
+    const realOpenSync = fs.openSync;
+    const nonblocking = fs.constants.O_NONBLOCK;
+    fs.openSync = ((...args: Parameters<typeof fs.openSync>) => {
+      const flags = args[1];
+      if (typeof flags === 'number' && nonblocking !== undefined && (flags & nonblocking) !== 0) {
+        throw Object.assign(new Error('open: O_NONBLOCK rejected by runtime'), { code: 'EOPNOTSUPP' });
+      }
+      return realOpenSync(...args);
+    }) as typeof fs.openSync;
+    try {
+      const hooks = await plugin.server(silentPluginInput(dir));
+      // Directives loaded and approvals parsed through the plain-open
+      // fallback: the recorded approval admits the gate, no error.
+      await dispatchToolBefore(hooks, 'gate-flagreject-1', 'bash', { command: 'deploy.sh' });
+      await hooks.dispose!();
+      // The probe remembers: later reads open plain directly.
+      assert.equal(boundedReadState.openNonblocking, false, 'probe demotes after a rejected flagged open');
+    } finally {
+      fs.openSync = realOpenSync;
+      boundedReadState.openNonblocking = savedOpenNonblocking;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

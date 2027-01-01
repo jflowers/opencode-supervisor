@@ -25,14 +25,30 @@
  * crash or stall the supervised session, except the tool guard's
  * deliberate block throw (spike 1.3).
  *
- * Runtime: Bun / TypeScript. Entry: default-exported PluginModule
- * (spike 1.4 — file-source plugins must carry `id`).
+ * Runtime: Bun / TypeScript. Entry: default export spreads the v2
+ * `Plugin.define({ id, setup })` shape from `@opencode/plugin`
+ * (FR-124, design D1) beside `server`, so one artifact loads on
+ * OpenCode v1 (>=1.18.29, which calls `server()`) and v2 (which calls
+ * `setup`).
+ *
+ * FR-131 audit (support-opencode-v1-and-v2-from-one-pack, task 4.1):
+ * `index.ts` and `src/` contain no Bun-only APIs — no `Bun` global,
+ * no `bun`-scheme import — and `grep -R "Bun\." index.ts src/` returns
+ * no matches. Beyond universal JS built-ins the external surface is
+ * Node-standard modules (`node:fs`, `node:path`, `node:os`), the
+ * `Buffer`, `setTimeout`, and `import.meta.url` globals, and the two
+ * pinned SDKs (`@opencode-ai/plugin`, `@opencode/plugin`). The one v2
+ * portability question, `fs.constants.O_NONBLOCK` in `readBoundedFile`,
+ * is resolved (design D6 / task 4.2, FR-131): a runtime probe tries the
+ * flag and, where the runtime has none, falls back to a bounded
+ * open-stat-read that keeps the byte bound and error-value contract.
  */
 
 import fs from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import path from 'node:path';
-import { tool, type Hooks, type PluginInput, type PluginModule, type PluginOptions } from '@opencode-ai/plugin';
+import { tool, type Hooks, type PluginInput, type PluginModule, type PluginOptions, type ToolDefinition } from '@opencode-ai/plugin';
+import { Plugin } from '@opencode/plugin';
 import {
   DEFAULT_ARG_REPAIR,
   isPlainObject,
@@ -167,9 +183,9 @@ import {
   DEFAULT_EXTERNAL_ACCESS,
   EXTERNAL_GRANTS_FILE,
   findExternalPaths,
+  gateEvaluatesCall,
   grantCovers,
   grantFileRecord,
-  isGateNeutralTool,
   matchQuestionReplies,
   MAX_EXTERNAL_GRANTS_FILE_BYTES,
   MAX_PENDING_ACCESS_REQUESTS,
@@ -752,9 +768,30 @@ function emptySessionState(): SessionState {
 }
 
 /**
+ * Wiring degradations recorded during the v2 adapter's `setup` (FR-124):
+ * one report record per degraded feature — an eviction-protected system
+ * record (see `AgentReport.system`) for each inactive security guard, an
+ * ordinary record for each disabled convenience feature. Every session
+ * this plugin load supervises starts with copies of these records in its
+ * agent-console report storage (see `sessionState.get`), so the
+ * degradation reaches the engineer through the memo and the console, not
+ * the log alone. Empty on v1 hosts (nothing records into it) and on a
+ * clean v2 load; reset at each `setup` entry so a reload that registers
+ * everything never reseeds stale notices. Structurally bounded: each
+ * adapter wiring records at most once per load (one record per guard it
+ * carries plus one for its convenience features), and the wiring count
+ * is fixed.
+ */
+const v2DegradationRecords: AgentReport[] = [];
+
+/**
  * Session-state accessor (design D4). `get` initializes the session's
  * entry on first access (get/init) and returns the live object — array
- * and Set mutations write through. `peek` reads without initializing,
+ * and Set mutations write through. Fresh state is seeded with the
+ * current v2 load's degradation records (FR-124): setup runs before any
+ * session initializes, so a session born under a degraded load carries
+ * the notices from its first report read, in protected system slots the
+ * report cap cannot evict. `peek` reads without initializing,
  * for read-only consumers (the memo transform) that must not create
  * state as a lookup side effect. `cleanup` drops one session's state;
  * `clearAll` backs `dispose`. No persistence: state dies with the
@@ -772,6 +809,11 @@ export const sessionState = {
       return existing;
     }
     const created = emptySessionState();
+    if (v2DegradationRecords.length > 0) {
+      // Copies, not aliases: each session's report storage is its own
+      // bounded array (FR-035); the registry feeds fresh sessions only.
+      created.agentReports = v2DegradationRecords.map((record) => ({ ...record }));
+    }
     sessions.set(sessionId, created);
     return created;
   },
@@ -1772,6 +1814,89 @@ const loadDirectiveFiles = (
 };
 
 /**
+ * FR-131 runtime probe for the bounded read (task 4.2): whether this
+ * runtime's `fs.openSync` accepts the `O_NONBLOCK` flag. Initialized
+ * from the flag constant's presence and demoted on first use when a
+ * flagged open fails where a plain open reaches the filesystem — the
+ * restricted-Node case design D6 guards against. Exported, like
+ * `configPathState`, so tests can read the memo and force the fallback
+ * branch on hosts — Bun, Node on Linux — whose `openSync` accepts the
+ * flag; `forceOpenNonblocking` null leaves the probe in charge.
+ */
+export const boundedReadState = {
+  openNonblocking: typeof fs.constants.O_NONBLOCK === 'number',
+  forceOpenNonblocking: null as boolean | null,
+};
+
+/**
+ * Records the probe's negative result — this runtime rejects
+ * `O_NONBLOCK` — so later bounded reads open plain directly instead of
+ * paying the failed flagged attempt on every read. Skipped while a test
+ * forces the probe, keeping the override authoritative.
+ */
+const demoteNonblockingOpen = (): void => {
+  if (boundedReadState.forceOpenNonblocking === null) {
+    boundedReadState.openNonblocking = false;
+  }
+};
+
+/**
+ * Opens one file for the bounded read under the FR-131 probe: tries the
+ * non-blocking open first — a FIFO or device planted at a guarded path
+ * must fail, not stall the event loop — and falls back to a plain open
+ * when the runtime has no `O_NONBLOCK` (the constant is missing, or the
+ * flagged open fails where a plain open reaches the filesystem). The
+ * caller's stat-then-bounded-read applies to the returned descriptor
+ * either way; only the anti-stall hardening degrades on the fallback.
+ * An absent file (ENOENT) reports `absent`, never an error.
+ *
+ * @param filePath Absolute path to open.
+ * @returns The open descriptor, or the absent/error outcome for the
+ *   caller to report; `fd` null means nothing was opened.
+ */
+const openBoundedDescriptor = (
+  filePath: string
+): { fd: number | null; absent: boolean; error: string | null } => {
+  const forced = boundedReadState.forceOpenNonblocking;
+  const nonblocking =
+    (forced ?? boundedReadState.openNonblocking) &&
+    typeof fs.constants.O_NONBLOCK === 'number';
+  let flaggedFailure: unknown = null;
+  if (nonblocking) {
+    try {
+      return {
+        fd: fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK),
+        absent: false,
+        error: null,
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        // The flagged open reached the filesystem and answered the
+        // path: absence is a file outcome, not a flag rejection.
+        return { fd: null, absent: true, error: null };
+      }
+      flaggedFailure = error;
+    }
+  }
+  try {
+    const fd = fs.openSync(filePath, fs.constants.O_RDONLY);
+    // The plain open answered where the flagged one failed: the runtime
+    // rejects the flag (FR-131), not the file.
+    if (flaggedFailure !== null) demoteNonblockingOpen();
+    return { fd, absent: false, error: null };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      if (flaggedFailure !== null) demoteNonblockingOpen();
+      return { fd: null, absent: true, error: null };
+    }
+    // The plain open's error is the file's own answer whether the
+    // flagged failure was the flag or the file; report it and leave the
+    // probe untouched — the failure cannot be attributed.
+    return { fd: null, absent: false, error: errorText(error) };
+  }
+};
+
+/**
  * Reads the engineer's approval records (FR-044) from
  * `<directory>/.opencode/supervisor/approvals.json`, fresh, for
  * a call that just matched an approve gate — approvals and
@@ -1791,9 +1916,14 @@ const loadDirectiveFiles = (
  * reported as absent (absence is a state, not an error); an oversized
  * file reports the bound error with `what` naming the file kind; any
  * other failure returns its error text. Review round 3: the open is
- * non-blocking and non-regular files — a FIFO planted at a guarded
- * path would stall a plain open forever — report 'not a regular
- * file' instead of hanging the event loop.
+ * non-blocking where the runtime allows it, and non-regular files — a
+ * FIFO planted at a guarded path would stall a plain open forever —
+ * report 'not a regular file' instead of hanging the event loop.
+ * FR-131 (task 4.2): where the runtime has no non-blocking open,
+ * `openBoundedDescriptor` falls back to a plain open and this
+ * stat-then-read stays truly bounded — at most `maxBytes` bytes are
+ * ever allocated or read, never `readFileSync`-then-check-size — so
+ * the byte bound and error-value contract hold on both branches.
  *
  * @param filePath Absolute path to read.
  * @param maxBytes The inclusive upper bound on bytes read.
@@ -1805,17 +1935,12 @@ const readBoundedFile = (
   maxBytes: number,
   what: string
 ): { text: string | null; error: string | null } => {
-  let fd: number;
-  try {
-    fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return { text: null, error: null };
-    }
-    return { text: null, error: errorText(error) };
+  const opened = openBoundedDescriptor(filePath);
+  if (opened.fd === null) {
+    return { text: null, error: opened.absent ? null : opened.error };
   }
   try {
-    const stats = fs.fstatSync(fd);
+    const stats = fs.fstatSync(opened.fd);
     if (!stats.isFile()) {
       return { text: null, error: `${what} is not a regular file` };
     }
@@ -1828,7 +1953,7 @@ const readBoundedFile = (
     const buffer = Buffer.alloc(stats.size);
     let read = 0;
     while (read < stats.size) {
-      const count = fs.readSync(fd, buffer, read, stats.size - read, read);
+      const count = fs.readSync(opened.fd, buffer, read, stats.size - read, read);
       if (count === 0) break;
       read += count;
     }
@@ -1836,7 +1961,7 @@ const readBoundedFile = (
   } catch (error) {
     return { text: null, error: errorText(error) };
   } finally {
-    fs.closeSync(fd);
+    fs.closeSync(opened.fd);
   }
 };
 
@@ -3553,16 +3678,18 @@ const server = async (input: PluginInput, options?: PluginOptions): Promise<Hook
               reason: `Tool '${hookInput.tool}' blocked by the supervisor: ${protectedReason}`,
             };
           }
-          // FR-082 (external-access design D3): after the protected-state
-          // check, before approve gates. Calls naming no external path, and
-          // reads under readPolicy 'allow', pay no I/O. Session grants are
-          // tried first (own, then inherited); the grants file is read
-          // fresh only for what they leave uncovered.
-          if (
-            verification.allowed &&
-            guardConfig.externalAccess.enabled &&
-            !isGateNeutralTool(hookInput.tool)
-          ) {
+          // FR-082 (external-access design D3; v2 opt-in per design D5 of
+          // support-opencode-v1-and-v2-from-one-pack): after the protected-state
+          // check, before approve gates — and, on OpenCode v2, before the host's
+          // own permission decision, so a permissive `external_directory`
+          // default cannot bypass the gate. `gateEvaluatesCall` makes the
+          // opt-in explicit: the supervisor's `enabled` flag alone decides, on
+          // either host — false gates nothing even though a v2 host permits
+          // external paths. Calls naming no external path, and reads under
+          // readPolicy 'allow', pay no I/O. Session grants are tried first
+          // (own, then inherited); the grants file is read fresh only for what
+          // they leave uncovered.
+          if (verification.allowed && gateEvaluatesCall(guardConfig.externalAccess.enabled, hookInput.tool)) {
             const accessClass = classifyToolAccess(hookInput.tool);
             const externalPaths = accessNeedsGrant(accessClass, guardConfig.externalAccess.readPolicy)
               ? findExternalPaths(hookInput.tool, output.args, pathContext())
@@ -4196,7 +4323,1244 @@ const server = async (input: PluginInput, options?: PluginOptions): Promise<Hook
   return hooks;
 };
 
-/** OpenCode plugin module (spike 1.4: file-source plugins must carry `id`). The id matches `PLUGIN_CONFIG_KEY` so a user discovering the registered plugin id can use it as the session-config key (review finding #5). */
-export const plugin = { id: PLUGIN_ID, server } satisfies PluginModule;
+// ── OpenCode v2 adapter (FR-124, design D1/D3; tasks 2.2–2.4) ───────
+//
+// The v2 host calls `setup(ctx)` and exposes domains instead of a client.
+// The adapter reuses `server()` unchanged (task 2.3 keeps the v1 suites
+// green) by bridging both directions: a v1-shaped client facade over the
+// `ctx` domains for the side-session/config/tool-list/log call sites, and
+// a hook mapping that registers the v1 hooks through `ctx.event.subscribe`,
+// `ctx.tool.hook("execute.before"/"after")`, `ctx.tool.transform`,
+// `ctx.session.hook("context")` (agent/model standing + memo), and
+// `ctx.session.hook("prompt")` (goal capture + command-goal parsing).
+// Cleanup (the returned `Plugin.Cleanup`) aborts the event pump, disposes
+// every retained registration, and runs the v1 `dispose` hook. Task 2.5
+// owns the structured degradation report and FR-124 error boundaries.
+
+/**
+ * The v1 event type as the shared `server()` handler sees it, derived
+ * from the v1 `Hooks` contract so this module never imports
+ * `@opencode-ai/sdk` directly (a transitive dependency a direct import
+ * would not reliably resolve).
+ */
+type V1Event = Parameters<NonNullable<Hooks['event']>>[0]['event'];
+
+/**
+ * The v1-shaped events the adapter synthesizes from v2 bus events. Only
+ * the fields the shared event handler reads are carried; v2 event types
+ * with no v1 counterpart are dropped, exactly as a v1 host's undeclared
+ * event types were. Per FR-132 (design D4) the per-session data (title,
+ * parentID, session identity) rides these events — never `ctx.location`,
+ * which is per-plugin instance.
+ */
+export type V2AdapterEvent =
+  | {
+      type: 'session.created';
+      properties: { info: { id: string; title?: string | null; parentID?: string | null } };
+    }
+  | {
+      type: 'session.updated';
+      properties: { info: { id: string; title?: string | null } };
+    }
+  | { type: 'session.deleted'; properties: { info: { id: string } } }
+  | { type: 'session.idle'; properties: { sessionID: string } }
+  | {
+      type: 'session.status';
+      properties: { sessionID: string; status: { type: string } };
+    }
+  | {
+      type: 'message.part.updated';
+      properties: {
+        part: {
+          type: 'reasoning';
+          id: string;
+          sessionID: string;
+          messageID: string;
+          time: { start: number; end: number };
+          text: string;
+        };
+      };
+    };
+
+/**
+ * Translates one v2 bus event into the v1 event shape the shared event
+ * handler consumes, or null when the event carries no v1 counterpart.
+ * The v2 bus has no `session.updated` (renames fold into that path) and
+ * no per-part `message.part.updated` stream: completed reasoning arrives
+ * as `session.reasoning.ended` and becomes the reasoning part the
+ * handler audits. A completed turn arrives as
+ * `session.execution.succeeded` and becomes the v1 idle event that
+ * drives text tool-call recovery: the bus `session.idle` exists in the
+ * SDK union, but a `run` host shuts down right after the turn ends,
+ * before it would fire. Pure.
+ *
+ * @param v2Event One event yielded by `ctx.event.subscribe`. Accepted
+ *        as `unknown`: the v2 event union is huge and the shared handler
+ *        reads a narrow, structurally-validated slice.
+ */
+export function v2EventToV1Event(v2Event: unknown): V2AdapterEvent | null {
+  if (typeof v2Event !== 'object' || v2Event === null) {
+    return null;
+  }
+  const event = v2Event as { type?: unknown; created?: unknown; data?: unknown };
+  if (typeof event.type !== 'string') {
+    return null;
+  }
+  const data = isPlainObject(event.data) ? event.data : {};
+  switch (event.type) {
+    case 'session.created': {
+      if (typeof data.sessionID !== 'string') {
+        return null;
+      }
+      return {
+        type: 'session.created',
+        properties: {
+          info: {
+            id: data.sessionID,
+            ...(typeof data.title === 'string' ? { title: data.title } : {}),
+            ...(typeof data.parentID === 'string' ? { parentID: data.parentID } : {}),
+          },
+        },
+      };
+    }
+    case 'session.renamed': {
+      if (typeof data.sessionID !== 'string') {
+        return null;
+      }
+      return {
+        type: 'session.updated',
+        properties: {
+          info: {
+            id: data.sessionID,
+            ...(typeof data.title === 'string' ? { title: data.title } : {}),
+          },
+        },
+      };
+    }
+    case 'session.deleted': {
+      if (typeof data.sessionID !== 'string') {
+        return null;
+      }
+      return { type: 'session.deleted', properties: { info: { id: data.sessionID } } };
+    }
+    case 'session.idle': {
+      if (typeof data.sessionID !== 'string') {
+        return null;
+      }
+      return { type: 'session.idle', properties: { sessionID: data.sessionID } };
+    }
+    // The v1 idle semantics (text tool-call recovery, command-end
+    // bookkeeping) ride the completed-turn event: a `run` host exits
+    // within milliseconds of it, long before the bus `session.idle`
+    // above would fire. recoverTextToolCall dedupes per message, so a
+    // host that fires both maps to one correction, not two.
+    case 'session.execution.succeeded': {
+      if (typeof data.sessionID !== 'string') {
+        return null;
+      }
+      return { type: 'session.idle', properties: { sessionID: data.sessionID } };
+    }
+    case 'session.status': {
+      if (typeof data.sessionID !== 'string') {
+        return null;
+      }
+      const status = isPlainObject(data.status) ? data.status : {};
+      return {
+        type: 'session.status',
+        properties: {
+          sessionID: data.sessionID,
+          status: { type: typeof status.type === 'string' ? status.type : '' },
+        },
+      };
+    }
+    case 'session.reasoning.ended': {
+      if (
+        typeof data.sessionID !== 'string' ||
+        typeof data.assistantMessageID !== 'string' ||
+        typeof data.text !== 'string'
+      ) {
+        return null;
+      }
+      const ordinal = typeof data.ordinal === 'number' && Number.isFinite(data.ordinal) ? data.ordinal : 0;
+      const ended = typeof event.created === 'number' ? event.created : Date.now();
+      return {
+        type: 'message.part.updated',
+        properties: {
+          part: {
+            type: 'reasoning',
+            // Ordinal-keyed id: the completed-parts bookkeeping in the
+            // shared handler dedupes on the part id within a message.
+            id: `r${ordinal}`,
+            sessionID: data.sessionID,
+            messageID: data.assistantMessageID,
+            time: { start: ended, end: ended },
+            text: data.text,
+          },
+        },
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+/**
+ * Derived v1 hook payload types (the `V1Event` precedent above):
+ * deriving from `Hooks` keeps this module off a direct
+ * `@opencode-ai/sdk` import, and the adapters below construct exactly
+ * the field slice the shared handlers read.
+ */
+type V1ChatMessageHandler = NonNullable<Hooks['chat.message']>;
+type V1ChatMessageInput = Parameters<V1ChatMessageHandler>[0];
+type V1ChatMessageOutput = Parameters<V1ChatMessageHandler>[1];
+type V1CommandBeforeHandler = NonNullable<Hooks['command.execute.before']>;
+type V1CommandBeforeInput = Parameters<V1CommandBeforeHandler>[0];
+
+/**
+ * The v1 hook calls one v2 prompt event fans out to (FR-132, design D4;
+ * task 2.4): `chat` carries the v1 `chat.message` pair, `command` the v1
+ * `command.execute.before` input when the prompt text starts with a
+ * slash, or null when it does not.
+ */
+export interface V2PromptDispatch {
+  /** `command.execute.before` input for a slash prompt, or null. */
+  command: V1CommandBeforeInput | null;
+  /** The `chat.message` (input, output) pair. */
+  chat: { input: V1ChatMessageInput; output: V1ChatMessageOutput };
+}
+
+/**
+ * Adapts one v2 prompt event into the v1 `chat.message` and, for a slash
+ * prompt, `command.execute.before` calls the shared handlers consume
+ * (task 2.4; the v1 `chat.message` equivalent). The v2 host fires this
+ * hook from its prompt-prepare path for user prompts only — the plugin's
+ * own steers enter through the synthetic admission path and never reach
+ * it, so no synthetic marker is needed. The event carries no agent or
+ * model (standing rides the context event, `v2ContextToStanding`), and
+ * v2 exposes no command-execution signal, so a leading `/` token stands
+ * in for v1's `command.execute.before` and fires first — v1's order,
+ * where the command hook precedes the command's own prompt. Odd payloads
+ * yield null — skip, never throw (FR-005). Pure.
+ */
+export function v2PromptToV1Calls(v2Event: unknown): V2PromptDispatch | null {
+  if (typeof v2Event !== 'object' || v2Event === null) {
+    return null;
+  }
+  const { sessionID, prompt } = v2Event as { sessionID?: unknown; prompt?: unknown };
+  if (typeof sessionID !== 'string' || sessionID === '' || !isPlainObject(prompt)) {
+    return null;
+  }
+  const { text } = prompt as { text?: unknown };
+  if (typeof text !== 'string') {
+    return null;
+  }
+  // Command-goal parsing: only a LEADING slash token names the task
+  // command — mid-text slashes are prose. normalizeCommand (guard
+  // profiles) strips the slashes; a bare `/` parses to no command.
+  const firstToken = text.trim().split(/\s+/)[0] ?? '';
+  const commandName = firstToken.startsWith('/') ? normalizeCommand(firstToken) : '';
+  // The shared chat.message handler reads only `message.role` and the
+  // text parts: the v1 message identity fields (id, sessionID, time,
+  // agent, part messageID) never reach it, and v2 exposes none of them
+  // at prompt time — so the adapter builds the minimal readable slice
+  // rather than fabricating identifiers. agent/model stay absent here;
+  // the context hook records them (v2ContextToStanding).
+  const chat: V2PromptDispatch['chat'] = {
+    input: { sessionID },
+    output: {
+      message: { role: 'user' },
+      parts: [{ type: 'text', text }],
+    } as unknown as V1ChatMessageOutput,
+  };
+  return {
+    command:
+      commandName !== '' ? ({ command: commandName, sessionID, arguments: '' } satisfies V1CommandBeforeInput) : null,
+    chat,
+  };
+}
+
+/**
+ * The per-session standing one v2 context event carries (FR-132, design
+ * D4): the session ID plus the agent and model the request resolved to.
+ */
+export interface V2SessionStanding {
+  /** The requesting session — the only key state is filed under. */
+  sessionID: string;
+  /** The resolved agent (Agent.ID); absent when the event omits it. */
+  agent?: string;
+  /** The v1-shaped model identity; absent when the event omits it. */
+  modelIdentity?: { providerID: string; modelID: string };
+}
+
+/**
+ * Extracts the session's standing agent and model from one v2 context
+ * event — the only v2 signal carrying the resolved pair per request (the
+ * v1 `chat.message` input equivalent). Model.Ref is
+ * `{providerID, id, variant?}`; this is the reverse of the facade's
+ * switchModel mapping. Odd payloads yield null; an absent agent or model
+ * stays absent so a later capture is never clobbered with empties (the
+ * shared handler only assigns when present). Pure.
+ */
+export function v2ContextToStanding(v2Event: unknown): V2SessionStanding | null {
+  if (typeof v2Event !== 'object' || v2Event === null) {
+    return null;
+  }
+  const { sessionID, agent, model } = v2Event as { sessionID?: unknown; agent?: unknown; model?: unknown };
+  if (typeof sessionID !== 'string' || sessionID === '') {
+    return null;
+  }
+  const standing: V2SessionStanding = { sessionID };
+  if (typeof agent === 'string' && agent !== '') {
+    standing.agent = agent;
+  }
+  const ref = isPlainObject(model) ? model : undefined;
+  const providerID = ref?.providerID;
+  const id = ref?.id;
+  if (typeof providerID === 'string' && providerID !== '' && typeof id === 'string' && id !== '') {
+    standing.modelIdentity = { providerID, modelID: id };
+  }
+  return standing;
+}
+
+/**
+ * Minimal v1 message view the shared audit, steer, and recovery paths
+ * consume: identity fields plus text/reasoning/tool parts. Only those
+ * fields are populated — v2's flat message model has no `mode`/`error`
+ * equivalents, and every path that reads them treats absent as unset.
+ */
+export interface V1MessageView {
+  info: {
+    id?: string;
+    sessionID?: string;
+    role?: string;
+    providerID?: string;
+    modelID?: string;
+    agent?: string;
+  };
+  parts: Array<{ type: string; text?: string; callID?: string; tool?: string }>;
+}
+
+/**
+ * Translates one v2 assistant content array into v1 view parts. Every
+ * field is narrowed before use — the context stream is host data and
+ * `null` is a valid value at every seam — and unknown or malformed
+ * parts drop silently, the same tolerant read v1 gave its own parts.
+ * Pure.
+ *
+ * @param content The `content` array of a v2 assistant message; any
+ *        non-array value yields no parts.
+ * @returns The translated view parts, in order.
+ */
+const translateV2ContentParts = (content: unknown): V1MessageView['parts'] => {
+  const parts: V1MessageView['parts'] = [];
+  if (!Array.isArray(content)) {
+    return parts;
+  }
+  for (const rawPart of content) {
+    if (typeof rawPart !== 'object' || rawPart === null) {
+      continue;
+    }
+    const part = rawPart as Record<string, unknown>;
+    if (part.type === 'text' && typeof part.text === 'string') {
+      parts.push({ type: 'text', text: part.text });
+    } else if (part.type === 'reasoning' && typeof part.text === 'string') {
+      parts.push({ type: 'reasoning', text: part.text });
+    } else if (part.type === 'tool' && typeof part.id === 'string') {
+      parts.push({
+        type: 'tool',
+        callID: part.id,
+        ...(typeof part.name === 'string' ? { tool: part.name } : {}),
+      });
+    }
+  }
+  return parts;
+};
+
+/**
+ * Translates v2's flat session messages (`ctx.session.context`) into the
+ * `{info, parts}` views the shared code paths read (steer targets, repair
+ * evidence, subagent recovery). User messages carry no model/agent in
+ * v2, so steer targets degrade to the session's model — the same
+ * fallback v1 used for sessions without that data. Pure.
+ *
+ * @param messages The array `ctx.session.context` resolved with.
+ * @param sessionID Stamped onto every view: the v1 paths key state and
+ *        audit prompts by it.
+ */
+export function translateV2Messages(messages: unknown, sessionID: string): V1MessageView[] {
+  if (!Array.isArray(messages)) {
+    return [];
+  }
+  const views: V1MessageView[] = [];
+  for (const raw of messages) {
+    if (typeof raw !== 'object' || raw === null) {
+      continue;
+    }
+    const message = raw as Record<string, unknown>;
+    // v2's context stream interleaves turn-boundary markers
+    // (`{type: 'idle', outcome}`, one per completed turn) with the real
+    // messages. v1's session.messages never carried them, and every
+    // consumer of this translation reads "the session's messages" — a
+    // trailing marker would hide the last real message from the
+    // last-turn assessments — so the markers drop here.
+    if (message.type === 'idle') {
+      continue;
+    }
+    const id = typeof message.id === 'string' ? message.id : undefined;
+    const base = { ...(id !== undefined ? { id } : {}), sessionID };
+    const type = typeof message.type === 'string' ? message.type : 'user';
+    if (type === 'assistant') {
+      const model = isPlainObject(message.model) ? message.model : {};
+      views.push({
+        info: {
+          ...base,
+          role: 'assistant',
+          ...(typeof model.providerID === 'string' ? { providerID: model.providerID } : {}),
+          ...(typeof model.id === 'string' ? { modelID: model.id } : {}),
+          ...(typeof message.agent === 'string' ? { agent: message.agent } : {}),
+        },
+        parts: translateV2ContentParts(message.content),
+      });
+    } else if (type === 'user' || type === 'synthetic') {
+      const text = typeof message.text === 'string' ? message.text : '';
+      views.push({
+        info: { ...base, role: 'user' },
+        parts: text === '' ? [] : [{ type: 'text', text }],
+      });
+    } else {
+      views.push({ info: { ...base, role: type }, parts: [] });
+    }
+  }
+  return views;
+}
+
+/**
+ * Flattens a v2 tool result (`Tool.Result`: string content, content
+ * parts, or raw output) into the single output string the shared
+ * after-hook record expects. Pure.
+ */
+export function v2ToolResultOutput(result: unknown): string {
+  if (typeof result !== 'object' || result === null) {
+    return typeof result === 'string' ? result : '';
+  }
+  const record = result as Record<string, unknown>;
+  if (typeof record.content === 'string') {
+    return record.content;
+  }
+  if (Array.isArray(record.content)) {
+    const texts: string[] = [];
+    for (const part of record.content) {
+      if (isPlainObject(part) && part.type === 'text' && typeof part.text === 'string') {
+        texts.push(part.text);
+      }
+    }
+    return texts.join('');
+  }
+  if (typeof record.output === 'string') {
+    return record.output;
+  }
+  return '';
+}
+
+/**
+ * First non-empty text part of a v1 prompt body — the prompt text the
+ * side-session call sites put into `body.parts`. Private.
+ */
+function firstTextOfParts(parts: unknown): string | null {
+  if (!Array.isArray(parts)) {
+    return null;
+  }
+  for (const part of parts) {
+    if (isPlainObject(part) && part.type === 'text' && typeof part.text === 'string' && part.text !== '') {
+      return part.text;
+    }
+  }
+  return null;
+}
+
+/**
+ * Narrows a v2 tool input schema to the plain JSON-schema object the
+ * repair validator reads; effect Codec / Standard Schema inputs are
+ * skipped, so repair simply declines to cover that tool. Private.
+ */
+function jsonSchemaLike(input: unknown): Record<string, unknown> | undefined {
+  return isPlainObject(input) && typeof input.type === 'string' ? input : undefined;
+}
+
+/**
+ * Payload and envelope shapes of the v1 client call sites this file's
+ * `server()` issues — hand-mirrored (verified call site by call site)
+ * because the facade below crosses one intentional
+ * `as unknown as PluginInput` cast: the v1 SDK's static types govern the
+ * call sites, not the facade, and the v2 CI leg (task 5.2) exercises
+ * each call at runtime.
+ */
+type V1FacadeCreateCall = { body?: { title?: string; parentID?: string }; query?: { directory?: string } };
+type V1FacadeIdCall = { path: { id: string } };
+type V1FacadeMessagesCall = { path: { id: string }; query?: { limit?: number } };
+type V1FacadePromptCall = {
+  path: { id: string };
+  query?: { directory?: string };
+  body?: {
+    model?: { providerID: string; modelID: string };
+    variant?: string;
+    parts: Array<{ type?: string; text?: string }>;
+  };
+};
+
+/** v1 SDK envelope the delete/abort/promptAsync sites test for `.error`. */
+type V1FacadeErrorEnvelope = { error?: unknown };
+
+/**
+ * The v1 client surface `server()` uses, reimplemented over the v2 `ctx`
+ * domains. Degrading behaviors (each noted for task 2.5's structured
+ * report):
+ * - `app.log` writes to the console (v2 `ctx.app` exposes only
+ *   name/version/channel — no logging API): `writeV2LogEntry` maps
+ *   levels onto the server process's stderr/stdout so supervisor
+ *   diagnostics, including FR-124's load-time degradation entries,
+ *   land somewhere a silent no-op would drop. Every v1 log call was
+ *   already fire-and-forget (FR-053), so nothing blocks on it.
+ * - `config.get` always rejects (v2 `Plugin.Context` has no config
+ *   domain): the existing fail-open fallback runs, so audits are
+ *   invariants-only unless an auditorModel is configured explicitly.
+ * - `tool.list` drops the provider/model query (v2 lists tools
+ *   model-agnostically); the repair cache key becomes inert, never
+ *   wrong.
+ * - Side-session prompts cannot disable tools per call (v2 has no
+ *   per-prompt tools override); the side sessions stay instructions-led.
+ * - `session.prompt` emulates v1's synchronous reply: pin the model via
+ *   `switchModel`, prompt, wait for the turn to settle (experimental
+ *   `session.wait`, pinned SDK), then read the last assistant message.
+ *   `session.promptAsync` maps to synthetic steering and drops
+ *   per-prompt model pinning.
+ */
+interface V1ClientFacade {
+  session: {
+    create: (call: V1FacadeCreateCall) => Promise<{ data?: { id?: string; parentID?: string | null } }>;
+    delete: (call: V1FacadeIdCall) => Promise<V1FacadeErrorEnvelope>;
+    abort: (call: V1FacadeIdCall) => Promise<V1FacadeErrorEnvelope>;
+    get: (call: V1FacadeIdCall) => Promise<{ data?: { id?: string; parentID?: string | null } }>;
+    messages: (call: V1FacadeMessagesCall) => Promise<{ data?: V1MessageView[] }>;
+    prompt: (call: V1FacadePromptCall) => Promise<{ data?: V1MessageView }>;
+    promptAsync: (call: V1FacadePromptCall) => Promise<V1FacadeErrorEnvelope>;
+  };
+  app: { log: (call: { body?: unknown }) => Promise<void> };
+  config: { get: (call: unknown) => Promise<never> };
+  tool: { list: (call: unknown) => Promise<{ data?: Array<{ id?: string; parameters?: unknown }> }> };
+}
+
+/**
+ * Console fallback for supervisor log entries on a v2 host (FR-124): the
+ * v2 `ctx.app` domain exposes only name/version/channel — no logging
+ * API — so `createV2ClientFacade` routes the v1 `app.log` surface here.
+ * Maps the entry's level onto the server process's stderr/stdout under
+ * the entry's service tag, keeping FR-053's fire-and-forget contract:
+ * never throws, never blocks, and an entry that cannot be extracted or
+ * written degrades to the closest line rather than surfacing in a hook.
+ * Deliberate I/O in the facade adapter: the console is the only channel
+ * a v2 host guarantees, and FR-124's load-time degradation entries must
+ * land somewhere a silent no-op would drop them.
+ *
+ * @param body The v1 log entry body (`PluginLogEntry`: service, level,
+ *        message, extra?).
+ */
+function writeV2LogEntry(body: unknown): void {
+  try {
+    const entry = isPlainObject(body) ? body : {};
+    const service = typeof entry.service === 'string' && entry.service !== '' ? entry.service : PLUGIN_ID;
+    const message =
+      typeof entry.message === 'string'
+        ? entry.message
+        : Object.keys(entry).length > 0
+          ? JSON.stringify(entry)
+          : '(no message)';
+    const extra = entry.extra === undefined || entry.extra === null ? '' : ` ${JSON.stringify(entry.extra)}`;
+    const line = `[${service}] ${message}${extra}`;
+    if (entry.level === 'error') {
+      console.error(line);
+    } else if (entry.level === 'warn') {
+      console.warn(line);
+    } else {
+      console.log(line);
+    }
+  } catch {
+    // Absorbed like a rejected POST (FR-053): logging never surfaces.
+  }
+}
+
+/**
+ * Builds the v1 `PluginInput.client` facade over the v2 `ctx` domains.
+ * Private; see `V1ClientFacade` for the per-method degradations.
+ */
+function createV2ClientFacade(ctx: Plugin.Context): V1ClientFacade {
+  const directory = ctx.location.directory;
+  const session = {
+    create: async (call: V1FacadeCreateCall): Promise<{ data?: { id?: string; parentID?: string | null } }> => {
+      const info = await ctx.session.create({
+        ...(call.body?.title !== undefined ? { title: call.body.title } : {}),
+        ...(call.body?.parentID !== undefined ? { parentID: call.body.parentID } : {}),
+        // v1 created side sessions in the plugin's project directory
+        // (`query.directory` was always `input.directory`); v2 keeps that
+        // anchor via the create location.
+        location: { directory: call.query?.directory ?? directory },
+      });
+      return { data: { id: info.id, ...(info.parentID !== undefined ? { parentID: info.parentID } : {}) } };
+    },
+    delete: async (call: V1FacadeIdCall): Promise<V1FacadeErrorEnvelope> => {
+      try {
+        await ctx.session.remove({ sessionID: call.path.id });
+        return {};
+      } catch (error) {
+        // v1 SDK resolved API failures into the `.error` envelope; the
+        // delete sites branch on it instead of catching.
+        return { error: { message: errorText(error) } };
+      }
+    },
+    abort: async (call: V1FacadeIdCall): Promise<V1FacadeErrorEnvelope> => {
+      try {
+        await ctx.session.interrupt({ sessionID: call.path.id });
+        return {};
+      } catch (error) {
+        return { error: { message: errorText(error) } };
+      }
+    },
+    get: async (call: V1FacadeIdCall): Promise<{ data?: { id?: string; parentID?: string | null } }> => {
+      const info = await ctx.session.get({ sessionID: call.path.id });
+      return { data: { id: info.id, ...(info.parentID !== undefined ? { parentID: info.parentID } : {}) } };
+    },
+    messages: async (call: V1FacadeMessagesCall): Promise<{ data?: V1MessageView[] }> => {
+      const raw = await ctx.session.context({ sessionID: call.path.id });
+      const all = translateV2Messages(raw, call.path.id);
+      // v1's limit N meant the LAST N messages, chronological order.
+      const limit = call.query?.limit;
+      return { data: limit === undefined ? all : all.slice(-limit) };
+    },
+    prompt: async (call: V1FacadePromptCall): Promise<{ data?: V1MessageView }> => {
+      const sessionID = call.path.id;
+      // v1 pinned the side-session model per prompt; v2 prompts carry no
+      // model, so the pin moves to session model selection.
+      const model = call.body?.model;
+      if (model !== undefined && typeof model.providerID === 'string' && typeof model.modelID === 'string') {
+        await ctx.session.switchModel({
+          sessionID,
+          model: {
+            providerID: model.providerID,
+            id: model.modelID,
+            ...(typeof call.body?.variant === 'string' ? { variant: call.body.variant } : {}),
+          },
+        });
+      }
+      const text = firstTextOfParts(call.body?.parts);
+      if (text === null) {
+        throw new Error('v2 prompt adapter: no text part in prompt body');
+      }
+      await ctx.session.prompt({ sessionID, text });
+      // v1 resolved prompt() with the completed reply; v2 resolves at
+      // admission, so wait for the turn to settle before reading it.
+      await ctx.session.wait({ sessionID });
+      const raw = await ctx.session.context({ sessionID });
+      const messages = translateV2Messages(raw, sessionID);
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        if (messages[i].info.role === 'assistant') {
+          return { data: messages[i] };
+        }
+      }
+      return {};
+    },
+    promptAsync: async (call: V1FacadePromptCall): Promise<V1FacadeErrorEnvelope> => {
+      const text = firstTextOfParts(call.body?.parts);
+      if (text === null) {
+        return { error: { message: 'v2 steer adapter: no text part in prompt body' } };
+      }
+      try {
+        // v1's async prompt steered the running turn; v2's synthetic
+        // message with delivery "steer" is the same interrupt.
+        await ctx.session.synthetic({ sessionID: call.path.id, text, delivery: 'steer' });
+        return {};
+      } catch (error) {
+        return { error: { message: errorText(error) } };
+      }
+    },
+  };
+  return {
+    session,
+    app: {
+      // v2 ctx.app has no logging API, so entries fall back to the
+      // server process's console (see V1ClientFacade; FR-124).
+      log: async (call: { body?: unknown }): Promise<void> => {
+        writeV2LogEntry(call.body);
+      },
+    },
+    config: {
+      // Always rejects: no config domain on Plugin.Context. The call
+      // site's fail-open path catches and degrades.
+      get: async (_call: unknown): Promise<never> => {
+        throw new Error('host config lookup is unavailable through the OpenCode v2 plugin context');
+      },
+    },
+    tool: {
+      list: async (_call: unknown): Promise<{ data?: Array<{ id?: string; parameters?: unknown }> }> => {
+        const tools = await ctx.tool.list();
+        return {
+          data: tools.map((entry) => ({
+            // v1 keyed tools by name; v2's registry id can differ from
+            // the effective name the agent calls.
+            id: entry.name,
+            parameters: jsonSchemaLike(entry.input),
+          })),
+        };
+      },
+    },
+  };
+}
+
+/**
+ * Converts one v1 console tool definition into the v2 `editor.add`
+ * shape. The zod args become a JSON schema (the one ValueSchema branch
+ * the repair validator can also read); the execute adapter synthesizes
+ * the v1 ToolContext — v2's context drops `directory`, `worktree`,
+ * `abort`, `metadata`, and `ask`, and the console tools read only
+ * `sessionID` — and maps the v1 ToolResult onto v2's
+ * `{content, metadata}` result. Private.
+ *
+ * @param name The v1 tool-map key: the name the agent calls.
+ * @param definition The v1 `tool()` definition from `hooks.tool`.
+ * @param directory The plugin-instance directory (v1 passed the session
+ *        directory; v2 exposes no per-session directory on the context).
+ */
+function v1ToolToV2Definition(
+  name: string,
+  definition: ToolDefinition,
+  directory: string
+): {
+  name: string;
+  description: string;
+  input: Record<string, unknown>;
+  execute: (
+    args: unknown,
+    context: { sessionID: string; messageID?: string; agent?: string; signal?: AbortSignal }
+  ) => Promise<{ content: string; metadata?: Record<string, unknown> }>;
+} {
+  return {
+    name,
+    description: definition.description,
+    // Fresh-literal spread: the zod-generated schema is a named
+    // interface, which would not satisfy the JsonSchema index
+    // signature without it.
+    input: { ...tool.schema.toJSONSchema(tool.schema.object(definition.args)) } as Record<string, unknown>,
+    execute: async (args, context) => {
+      const result = await definition.execute(args as Parameters<typeof definition.execute>[0], {
+        sessionID: context.sessionID,
+        messageID: typeof context.messageID === 'string' ? context.messageID : '',
+        agent: typeof context.agent === 'string' ? context.agent : '',
+        directory,
+        worktree: directory,
+        abort: context.signal ?? new AbortController().signal,
+        metadata: () => undefined,
+        ask: async () => undefined,
+      });
+      if (typeof result === 'string') {
+        return { content: result };
+      }
+      return {
+        content: result.output,
+        ...(result.metadata !== undefined ? { metadata: result.metadata } : {}),
+      };
+    },
+  };
+}
+
+/**
+ * One v2 adapter wiring the setup's error boundaries reason about
+ * (FR-124): the convenience features it carries, and — for the
+ * tool-guard registration — the security guards that ride it. The
+ * module constants below name each registration; `setup`'s boundary
+ * helpers key their degradation records and log lines off them, so a
+ * wiring's carrier set is declared once beside the wiring, not threaded
+ * through call sites as strings.
+ */
+type V2WiringSpec = {
+  /** Wiring identity used in degradation records and log lines. */
+  readonly name: string;
+  /** Convenience features this wiring carries (FR-124 fail-open set). */
+  readonly convenience: readonly string[];
+  /** Security guards this wiring carries; empty for convenience-only wirings. */
+  readonly guards: readonly string[];
+};
+
+/**
+ * The per-wiring fail-open registration helper `setup` creates
+ * (FR-005, FR-124): one surface's wiring failure must not take the
+ * others down, and the failure is recorded as a structured degradation.
+ */
+type V2Register = (
+  spec: V2WiringSpec,
+  wire: () => Promise<{ dispose: () => Promise<void> }>
+) => Promise<void>;
+
+/** Registration 1: bus events → the v1 `event` handler (audit steering, text tool-call recovery). */
+const V2_BUS_SPEC: V2WiringSpec = {
+  name: 'event.subscribe',
+  convenience: ['audit steering', 'text tool-call recovery'],
+  guards: [],
+};
+
+/**
+ * Registration 2: `tool.execute.before` — v1's (input, output) pair
+ * collapses into v2's single mutable event: arg repair writes flow back
+ * through event.input, and the guard's deliberate block throw propagates
+ * to v2 unchanged (spike 1.3). Carries all three security guards in full
+ * mode; `setup` infers the mode from server()'s returned hook set before
+ * recording, so repair-only mode never claims guards it stripped.
+ */
+const V2_BEFORE_SPEC: V2WiringSpec = {
+  name: 'tool.execute.before',
+  convenience: ['tool-argument repair'],
+  guards: ['the tool guard', 'the external-access gate', 'the protected-state check'],
+};
+
+/** Registration 3: `tool.execute.after` — solved items, grant notes, task-result rewrites. */
+const V2_AFTER_SPEC: V2WiringSpec = {
+  name: 'tool.execute.after',
+  convenience: ['solved-item capture', 'grant-note capture', 'subagent task-result rewrites'],
+  guards: [],
+};
+
+/** Registration 4: the console tools (`report`, `recall`, `request_audit`) → editor transform. */
+const V2_TOOLS_SPEC: V2WiringSpec = {
+  name: 'tool.transform',
+  convenience: ['the agent-console tools (report, recall, request_audit)'],
+  guards: [],
+};
+
+/** Registration 5: agent/model standing + memo injection → session context hook (FR-016, FR-072). */
+const V2_CONTEXT_SPEC: V2WiringSpec = {
+  name: 'session.context',
+  convenience: ['supervision memo delivery', 'agent/model capture'],
+  guards: [],
+};
+
+/** Registration 6: goal capture + command-goal parsing → session prompt hook (FR-013, FR-072). */
+const V2_PROMPT_SPEC: V2WiringSpec = {
+  name: 'session.prompt',
+  convenience: ['goal capture', 'command-goal parsing'],
+  guards: [],
+};
+
+/** Every wiring, in registration order — the manifest a total setup failure records. */
+const V2_ALL_WIRING_SPECS: readonly V2WiringSpec[] = [
+  V2_BUS_SPEC,
+  V2_BEFORE_SPEC,
+  V2_AFTER_SPEC,
+  V2_TOOLS_SPEC,
+  V2_CONTEXT_SPEC,
+  V2_PROMPT_SPEC,
+];
+
+/**
+ * Wires registration 5: the session context hook (FR-016, FR-072; task
+ * 2.4). The context event is the only v2 signal carrying the session's
+ * resolved agent and model — the v1 chat.message input equivalent — so
+ * both are recorded here in every mode, before the memo renders (fresh
+ * standing on the first memo, matching v1's
+ * chat.message-before-transform order). The prompt adapter passes no
+ * agent/model and the shared handler only assigns when present, so a
+ * context capture is never clobbered. Memo injection seeds a minimal
+ * v1-shaped message view carrying the sessionID (the shared handler
+ * derives it from the list), lets the handler append the memo message,
+ * and pushes each appended entry into the request as an AI-SDK user
+ * message. State is keyed by the event's sessionID (FR-132/design D4) —
+ * never `ctx.location`, which is per-plugin instance.
+ *
+ * @param ctx The v2 plugin context (session domain registration).
+ * @param register The fail-open registration helper.
+ * @param logger The adapter logger (fail-open error reporting).
+ * @param memoHandler The v1 messages-transform hook, when registered
+ *        (absent in repair-only mode — standing capture still runs).
+ * @param chatHandler The v1 chat.message hook; its presence keeps the
+ *        registration alive even without the memo.
+ */
+async function registerContextStandingAndMemo(
+  ctx: Plugin.Context,
+  register: V2Register,
+  logger: ReturnType<typeof createPluginLogger>,
+  memoHandler: unknown,
+  chatHandler: Hooks['chat.message']
+): Promise<void> {
+  if (typeof memoHandler !== 'function' && chatHandler === undefined) {
+    return;
+  }
+  await register(V2_CONTEXT_SPEC, () =>
+    ctx.session.hook('context', async (event) => {
+      try {
+        const standing = v2ContextToStanding(event);
+        if (standing !== null && !isAuditorSessionId(standing.sessionID)) {
+          const state = sessionState.get(standing.sessionID);
+          if (standing.agent !== undefined) {
+            state.agent = standing.agent;
+          }
+          if (standing.modelIdentity !== undefined) {
+            state.modelIdentity = standing.modelIdentity;
+          }
+        }
+        if (typeof memoHandler !== 'function') {
+          return; // repair-only mode: standing capture only
+        }
+        const view: Array<{ info?: { sessionID?: string }; parts?: Array<{ type?: string; text?: string }> }> = [
+          { info: { sessionID: event.sessionID } },
+        ];
+        const before = view.length;
+        await (memoHandler as MessagesTransformHandler)(undefined, { messages: view });
+        for (let i = before; i < view.length; i += 1) {
+          const entry = view[i];
+          const text = entry.parts?.find((part) => part?.type === 'text')?.text;
+          if (typeof text === 'string' && text !== '') {
+            event.messages.push({ role: 'user', content: [{ type: 'text', text }] });
+          }
+        }
+      } catch (error) {
+        logger.error(`v2 adapter: session.context hook failed open: ${errorText(error)}`);
+      }
+    })
+  );
+}
+
+/**
+ * Wires registration 6: the session prompt hook (FR-013, FR-072; task
+ * 2.4) — the v1 `chat.message` equivalent. The v2 host fires this hook
+ * from its prompt-prepare path for user prompts only; the plugin's own
+ * steers enter through the synthetic admission path and never reach it,
+ * so no synthetic marker is needed. The event carries no agent or model
+ * (they ride the context hook), and v2 exposes no command-execution
+ * signal, so a leading `/` in the text stands in for the v1
+ * `command.execute.before` input and fans out first — v1's order, where
+ * the command hook fires before the command's prompt reaches
+ * chat.message. Keyed by the event's sessionID (FR-132/design D4).
+ *
+ * @param ctx The v2 plugin context (session domain registration).
+ * @param register The fail-open registration helper.
+ * @param logger The adapter logger (fail-open error reporting).
+ * @param chatHandler The v1 chat.message hook (goal capture).
+ * @param commandHandler The v1 command.execute.before hook (command
+ *        scoping).
+ */
+async function registerPromptGoalCapture(
+  ctx: Plugin.Context,
+  register: V2Register,
+  logger: ReturnType<typeof createPluginLogger>,
+  chatHandler: Hooks['chat.message'],
+  commandHandler: Hooks['command.execute.before']
+): Promise<void> {
+  if (chatHandler === undefined && commandHandler === undefined) {
+    return;
+  }
+  await register(V2_PROMPT_SPEC, () =>
+    ctx.session.hook('prompt', async (event) => {
+      try {
+        const dispatch = v2PromptToV1Calls(event);
+        if (dispatch === null) {
+          return;
+        }
+        if (dispatch.command !== null && commandHandler !== undefined) {
+          await commandHandler(dispatch.command, { parts: [] });
+        }
+        if (chatHandler !== undefined) {
+          await chatHandler(dispatch.chat.input, dispatch.chat.output);
+        }
+      } catch (error) {
+        logger.error(`v2 adapter: session.prompt hook failed open: ${errorText(error)}`);
+      }
+    })
+  );
+}
+
+/**
+ * OpenCode v2 entry (FR-124, design D1): the v2 host calls `setup(ctx)`
+ * instead of `server()`. The adapter builds a v1-shaped `PluginInput`
+ * facade over the `ctx` domains, reuses `server()` unchanged, and maps
+ * the returned v1 hooks onto v2 registrations: `event` →
+ * `ctx.event.subscribe`, `tool.execute.before`/`after` →
+ * `ctx.tool.hook`, the `tool` map → `ctx.tool.transform`, the messages
+ * transform and the agent/model standing capture →
+ * `ctx.session.hook("context")`, and goal capture with command-goal
+ * parsing → `ctx.session.hook("prompt")`. The returned cleanup aborts
+ * the event pump, disposes every retained registration, and runs the v1
+ * `dispose` hook. Per FR-132 (design D4), per-session data rides
+ * session events — never `ctx.location`, which is per-plugin instance.
+ *
+ * Error boundaries (FR-124, task 2.5): every registration is wrapped so
+ * a wiring failure never interrupts the supervised session. A
+ * convenience wiring that fails disables only the features it carries —
+ * logged, and recorded as an agent-console report record so the
+ * degradation reaches the engineer through the memo and console, never
+ * the log alone. The security wiring (registration 2 carries the tool
+ * guard, the external-access gate, and the protected-state check)
+ * attempts every registration path before declaring a guard inactive,
+ * then records each inactive guard in an eviction-protected system
+ * report record plus a load-time log entry. A registered security
+ * check that throws still fails closed: the before-hook below has no
+ * catch, so deliberate blocks — and unexpected failures — propagate to
+ * the v2 host. A total facade/server failure records the full wiring
+ * manifest and still resolves: setup itself must never interrupt the
+ * session either.
+ */
+const setup = async (ctx: Plugin.Context): Promise<Plugin.Cleanup> => {
+  // Per-load degradation state (FR-124): reset first, so a reload that
+  // registers everything never reseeds a previous load's notices.
+  v2DegradationRecords.length = 0;
+  // Bootstrap logger: until the facade exists, log lines go straight to
+  // the console fallback — v2 ctx.app carries no logging API at all, so
+  // a pre-facade failure has no other channel (FR-124 load-time entry).
+  const bootstrapLogger: PluginLogger = {
+    info: (message, extra) => writeV2LogEntry({ service: PLUGIN_ID, level: 'info', message, extra }),
+    warn: (message, extra) => writeV2LogEntry({ service: PLUGIN_ID, level: 'warn', message, extra }),
+    error: (message, extra) => writeV2LogEntry({ service: PLUGIN_ID, level: 'error', message, extra }),
+  };
+  let logger: PluginLogger = bootstrapLogger;
+  const registrations: Array<{ dispose: () => Promise<void> }> = [];
+  const controller = new AbortController();
+
+  /**
+   * Records one degraded wiring (FR-124): an eviction-protected system
+   * report record per inactive guard, an ordinary record for the
+   * disabled convenience features, and a log line for each. Storage is
+   * the durable carrier — seeded into every supervised session's report
+   * set by `sessionState.get` — the log line is the load-time entry,
+   * and the memo repeats the records; no carrier depends on another.
+   */
+  const recordWiringDegradation = (spec: V2WiringSpec, reason: string): void => {
+    const brief = reason.length > 300 ? `${reason.slice(0, 297)}...` : reason;
+    const addedAt = new Date().toISOString();
+    for (const guard of spec.guards) {
+      v2DegradationRecords.push({
+        kind: 'blocker',
+        text: `supervisor: ${guard} is inactive in this session (${spec.name} wiring unavailable: ${brief})`,
+        addedAt,
+        system: true,
+      });
+      logger.error(`v2 adapter: ${spec.name} wiring failed — ${guard} inactive: ${brief}`);
+    }
+    if (spec.convenience.length > 0) {
+      v2DegradationRecords.push({
+        kind: 'deviation',
+        text: `supervisor: ${spec.convenience.join(', ')} disabled in this session (${spec.name} wiring unavailable: ${brief})`,
+        addedAt,
+      });
+      logger.warn(`v2 adapter: ${spec.name} wiring failed — ${spec.convenience.join(', ')} disabled: ${brief}`);
+    }
+  };
+
+  /**
+   * Registers one convenience wiring (FR-124 fail-open): a failure
+   * disables only the features that wiring carries; the others proceed
+   * (FR-005).
+   */
+  const registerConvenience = async (
+    spec: V2WiringSpec,
+    wire: () => Promise<{ dispose: () => Promise<void> }>
+  ): Promise<void> => {
+    try {
+      registrations.push(await wire());
+    } catch (error) {
+      recordWiringDegradation(spec, errorText(error));
+    }
+  };
+
+  /**
+   * Registers the security wiring (FR-124): attempts every registration
+   * path in order and keeps the first that succeeds — a path's failure
+   * is not a guard going dark. Only when every path fails does it
+   * record each inactive guard and the repair deviation. The SDK pins
+   * exactly one blocking path today (`ctx.tool.hook('execute.before')`);
+   * the list is where further paths slot in if the SDK grows them.
+   */
+  const registerSecurity = async (
+    spec: V2WiringSpec,
+    paths: Array<() => Promise<{ dispose: () => Promise<void> }>>
+  ): Promise<void> => {
+    for (const attempt of paths) {
+      try {
+        registrations.push(await attempt());
+        return;
+      } catch (error) {
+        logger.warn(`v2 adapter: ${spec.name} registration path failed: ${errorText(error)}`);
+      }
+    }
+    recordWiringDegradation(spec, 'no registration path succeeded on this host');
+  };
+
+  // Facade + server boundary (FR-124): a host with absent or
+  // mismatched domains must still get a resolving setup. The mode is
+  // unknowable here, so record the full manifest, guards included —
+  // under-recording would tell the engineer a live guard is watching
+  // when nothing registered.
+  let hooks: Hooks;
+  try {
+    const facade = createV2ClientFacade(ctx);
+    // The facade's app.log writes through writeV2LogEntry, so from here
+    // every adapter- and server-level log line lands on the console.
+    logger = createPluginLogger(facade as unknown as PluginInput['client']);
+    // One documented cast: the facade mirrors the v1 client call sites
+    // (see V1ClientFacade); the v1 SDK's static types govern the call
+    // sites inside server(), and the v2 CI leg exercises the bridge.
+    const input = {
+      client: facade,
+      directory: ctx.location.directory,
+      // v2 exposes no per-worktree location (Location.Info carries only
+      // the directory), so the external-access root set collapses to the
+      // one root.
+      worktree: ctx.location.directory,
+    } as unknown as PluginInput;
+    hooks = await server(input, ctx.options);
+  } catch (error) {
+    for (const spec of V2_ALL_WIRING_SPECS) {
+      recordWiringDegradation(spec, errorText(error));
+    }
+    return async () => {};
+  }
+
+  // 1. Bus events → v1 `event` handler. Dispatch stays detached per
+  //    event, preserving v1's fire-and-forget concurrency: a slow audit
+  //    never stalls the pump.
+  const eventHandler = hooks.event;
+  if (eventHandler !== undefined) {
+    try {
+      const stream = ctx.event.subscribe({ signal: controller.signal });
+      const pump = async (): Promise<void> => {
+        try {
+          for await (const v2Event of stream) {
+            const v1Event = v2EventToV1Event(v2Event);
+            if (v1Event !== null) {
+              void eventHandler({ event: v1Event as unknown as V1Event });
+            }
+          }
+        } catch (error) {
+          if (!controller.signal.aborted) {
+            logger.error(`v2 adapter: event subscription failed open: ${errorText(error)}`);
+          }
+        }
+      };
+      void pump();
+    } catch (error) {
+      // Wiring failure (FR-124): the convenience features the bus
+      // carries degrade with a record, not a silent log line.
+      recordWiringDegradation(V2_BUS_SPEC, errorText(error));
+    }
+  }
+
+  // 2. tool.execute.before — v1's (input, output) pair collapses into
+  //    v2's single mutable event: arg repair writes flow back through
+  //    event.input, and the guard's deliberate block throw propagates
+  //    to v2 unchanged (spike 1.3). FR-124 fail-closed: the hook body
+  //    has no catch — a registered check that throws blocks the call.
+  const beforeHandler = hooks['tool.execute.before'];
+  if (beforeHandler !== undefined) {
+    // server() deletes hooks.event in repair-only mode, so `hooks.event`
+    // present ⇔ full mode ⇔ the guards ride this registration.
+    // Repair-only carries the arg-repair convenience alone, so its
+    // wiring failure records only that — never a notice claiming guards
+    // server() already stripped.
+    const guardWired = hooks.event !== undefined;
+    const spec: V2WiringSpec = guardWired ? V2_BEFORE_SPEC : { ...V2_BEFORE_SPEC, guards: [] };
+    await registerSecurity(spec, [
+      () =>
+        ctx.tool.hook('execute.before', async (event) => {
+          const output = { args: event.input };
+          await beforeHandler({ tool: event.tool, sessionID: event.sessionID, callID: event.id }, output);
+          event.input = output.args;
+        }),
+    ]);
+  }
+
+  // 3. tool.execute.after — flatten v2's nested result for the guard,
+  //    then write a changed output string back into event.result.content
+  //    so grant notes and subagent task-result rewrites still reach the
+  //    model.
+  const afterHandler = hooks['tool.execute.after'];
+  if (afterHandler !== undefined) {
+    await registerConvenience(V2_AFTER_SPEC, () =>
+      ctx.tool.hook('execute.after', async (event) => {
+        const result = event.status === 'completed' ? event.result : undefined;
+        const record = {
+          title: '',
+          output: v2ToolResultOutput(result),
+          metadata: isPlainObject(result) ? result.metadata : undefined,
+        };
+        const before = record.output;
+        await afterHandler(
+          { tool: event.tool, sessionID: event.sessionID, callID: event.id, args: event.input },
+          record
+        );
+        if (event.status === 'completed' && record.output !== before) {
+          event.result = {
+            ...(isPlainObject(result) ? result : {}),
+            content: record.output,
+          };
+        }
+      })
+    );
+  }
+
+  // 4. Console tools → editor transform. The callback must be
+  //    synchronous; one bad tool registration must not take the rest
+  //    down (one-bad-file rule).
+  const toolMap = hooks.tool;
+  if (toolMap !== undefined) {
+    await registerConvenience(V2_TOOLS_SPEC, () =>
+      ctx.tool.transform((editor) => {
+        for (const [name, definition] of Object.entries(toolMap)) {
+          try {
+            editor.add(v1ToolToV2Definition(name, definition, ctx.location.directory));
+          } catch (error) {
+            logger.error(`v2 adapter: console tool '${name}' registration failed open: ${errorText(error)}`);
+          }
+        }
+      })
+    );
+  }
+
+  // 5. Agent/model standing + memo injection → session context hook
+  //    (FR-016, FR-072; task 2.4): registerContextStandingAndMemo.
+  const memoHandler = (hooks as Record<string, unknown>)[MESSAGES_TRANSFORM_HOOK];
+  const chatHandler = hooks['chat.message'];
+  const commandHandler = hooks['command.execute.before'];
+  await registerContextStandingAndMemo(ctx, registerConvenience, logger, memoHandler, chatHandler);
+
+  // 6. Goal capture + command-goal parsing → session prompt hook
+  //    (FR-013, FR-072; task 2.4): registerPromptGoalCapture.
+  await registerPromptGoalCapture(ctx, registerConvenience, logger, chatHandler, commandHandler);
+
+  return async () => {
+    // Stop the pump first so no handler dispatch races disposal.
+    controller.abort();
+    for (const registration of registrations) {
+      try {
+        await registration.dispose();
+      } catch {
+        // Unload-time best effort (FR-005).
+      }
+    }
+    try {
+      await hooks.dispose?.();
+    } catch {
+      // Same fail-open stance.
+    }
+  };
+};
+
+/**
+ * OpenCode plugin module, dual-runtime shape (FR-124, design D1): the
+ * default export spreads the v2 `Plugin.define` fields beside `server`,
+ * so one artifact serves both hosts — the v1 loader (>=1.18.29) reads
+ * `id` and calls `server()`, the v2 loader calls `setup(ctx)`.
+ * `Plugin.define` is the identity function at runtime, so the spread is
+ * a shape contract, not a behavior change: v1 ignores `setup`, v2
+ * ignores `server`. The id stays `PLUGIN_ID` — the same literal as the
+ * session-config key and log service tag — so a user discovering the
+ * registered plugin id can use it as the session-config key (review
+ * finding #5) and the three can never drift apart (review finding #9).
+ */
+export const plugin = { ...Plugin.define({ id: PLUGIN_ID, setup }), server } satisfies PluginModule;
 
 export default plugin;

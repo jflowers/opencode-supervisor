@@ -43,6 +43,7 @@ jobs:
         # Keep tests from reading a global supervisor config.
         export XDG_CONFIG_HOME="$PWD/.ci-xdg"
         bun run typecheck
+        npm run check:bun-usage
         bun test
         npm run test:node
         npm run verify:package

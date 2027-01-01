@@ -19,15 +19,16 @@
     "LICENSE"
   ],
   "engines": {
-    "opencode": ">=1.19.0",
+    "opencode": ">=1.18.29 <2.0.0 || >=2.7.0 <3.0.0",
     "node": ">=22.18"
   },
   "scripts": {
     "test": "bun test",
-    "test:node": "node --test test/audit.test.ts test/memo.test.ts test/reminders.test.ts test/directives.test.ts test/console.test.ts test/gates.test.ts test/plugin-log.test.ts test/config-file.test.ts test/arg-repair.test.ts test/guard-profiles.test.ts test/external-access.test.ts test/text-tool-call.test.ts test/plugin-injected.test.ts",
+    "test:node": "node --test test/audit.test.ts test/memo.test.ts test/reminders.test.ts test/directives.test.ts test/console.test.ts test/gates.test.ts test/plugin-log.test.ts test/config-file.test.ts test/arg-repair.test.ts test/guard-profiles.test.ts test/external-access.test.ts test/text-tool-call.test.ts test/plugin-injected.test.ts test/v2-adapter.test.ts test/check-bun-usage.test.ts test/ci-check.test.ts test/verify-package.test.ts",
     "typecheck": "tsc --noEmit -p .",
+    "check:bun-usage": "node scripts/check-bun-usage.mjs",
     "verify:package": "node scripts/verify-package.mjs",
-    "prepublishOnly": "npm run typecheck && npm run verify:package"
+    "prepublishOnly": "npm run typecheck && npm run check:bun-usage && npm run verify:package"
   },
   "keywords": [
     "opencode",
@@ -49,8 +50,11 @@
   "publishConfig": {
     "access": "public"
   },
+  "dependencies": {
+    "@opencode/plugin": "2.7.0"
+  },
   "peerDependencies": {
-    "@opencode-ai/plugin": ">=1.19.0"
+    "@opencode-ai/plugin": ">=1.18.29"
   },
   "devDependencies": {
     "@opencode-ai/plugin": "^1.19.4",

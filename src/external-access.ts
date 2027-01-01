@@ -8,6 +8,14 @@
  * the memo section. Lexical only — no filesystem access, no
  * symlink resolution (design D1). Reading the grants file, session
  * state, and the hooks live in index.ts.
+ *
+ * Host-agnostic by contract (FR-082 as modified by
+ * support-opencode-v1-and-v2-from-one-pack, FR-129, design D5):
+ * OpenCode v2 permits paths outside the project by default, and
+ * that permissiveness is never an input here. The supervisor's own
+ * `externalAccess.enabled` flag alone decides — false gates
+ * nothing on either host; true blocks uncovered external writes
+ * regardless of the host's `external_directory` setting.
  */
 
 import { extractPolicyPaths } from './directives.ts';
@@ -160,6 +168,20 @@ export function isGateNeutralTool(tool: string): boolean {
 /** Whether a call of this class needs a grant under the policy (FR-082). */
 export function accessNeedsGrant(accessClass: AccessClass, readPolicy: ReadPolicy): boolean {
   return accessClass === 'write' || readPolicy === 'gate';
+}
+
+/**
+ * Whether the external-access gate evaluates a call at all (FR-082,
+ * FR-129, design D5 of support-opencode-v1-and-v2-from-one-pack):
+ * the supervisor's own `enabled` flag is the only switch, on every
+ * host — OpenCode v2 allows external paths by default, and that
+ * permissive default neither arms nor bypasses the gate, so no host
+ * setting is a parameter. With `enabled` false nothing is gated on
+ * either host; with it true, gate-neutral tools (design D2) stay
+ * exempt and every other call is evaluated for external paths.
+ */
+export function gateEvaluatesCall(enabled: boolean, tool: string): boolean {
+  return enabled && !isGateNeutralTool(tool);
 }
 
 /**
