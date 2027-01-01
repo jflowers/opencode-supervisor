@@ -435,6 +435,28 @@ test('FR-124: a refused security wiring records protected inactive-guard notices
   });
 });
 
+test('FR-124: unload clears the degradation registry so sessions born after it seed nothing', async () => {
+  await withCleanSupervisorEnv(async () => {
+    const { cleanup } = await startV2Plugin('/v2-plugin-instance-dir', {
+      failToolHooks: ['execute.before'],
+    });
+    try {
+      // The registry exists for this: a session born under the
+      // degraded load carries the notices.
+      const during = sessionState.get('s-registry-during');
+      assert.ok(during.agentReports.length > 0, 'a session born under the degraded load is seeded');
+    } finally {
+      await cleanup();
+    }
+    // Unload ends the load: the registry must not outlive it, or any
+    // session initialized later — in any test file sharing this
+    // process under bun test — seeds notices from a dead load. The
+    // audit suite's empty-session memo test failed exactly that way.
+    const after = sessionState.get('s-registry-after');
+    assert.deepEqual(after.agentReports, []);
+  });
+});
+
 test('FR-124: a missing event domain degrades only the bus features without claiming a guard went dark', async () => {
   await withCleanSupervisorEnv(async () => {
     const { cleanup, sessionHooks, toolHooks } = await startV2Plugin('/v2-plugin-instance-dir', {

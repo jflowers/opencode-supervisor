@@ -776,8 +776,11 @@ function emptySessionState(): SessionState {
  * agent-console report storage (see `sessionState.get`), so the
  * degradation reaches the engineer through the memo and the console, not
  * the log alone. Empty on v1 hosts (nothing records into it) and on a
- * clean v2 load; reset at each `setup` entry so a reload that registers
- * everything never reseeds stale notices. Structurally bounded: each
+ * clean v2 load; reset at each `setup` entry and cleared at unload (the
+ * returned cleanup) so the registry never outlives its load — a reload
+ * that registers everything never reseeds stale notices, and a session
+ * born after the load never sees notices it cannot belong to.
+ * Structurally bounded: each
  * adapter wiring records at most once per load (one record per guard it
  * carries plus one for its convenience features), and the wiring count
  * is fixed.
@@ -5534,6 +5537,13 @@ const setup = async (ctx: Plugin.Context): Promise<Plugin.Cleanup> => {
   return async () => {
     // Stop the pump first so no handler dispatch races disposal.
     controller.abort();
+    // End the load's degradation registry with the load (FR-124): the
+    // records describe this load's wiring, so they must not outlive
+    // it. A session initialized after the unload — a reload without
+    // the plugin, or another plugin load sharing the process, as bun
+    // test's single-process runner does across test files — would
+    // otherwise seed notices from a load it never belonged to.
+    v2DegradationRecords.length = 0;
     for (const registration of registrations) {
       try {
         await registration.dispose();
