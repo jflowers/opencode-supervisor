@@ -1857,46 +1857,81 @@ const demoteNonblockingOpen = (): void => {
  * @returns The open descriptor, or the absent/error outcome for the
  *   caller to report; `fd` null means nothing was opened.
  */
-const openBoundedDescriptor = (
+const openBoundedDescriptor = (filePath: string): BoundedOpen => {
+  if (!nonblockingOpenEnabled()) {
+    return openPlainDescriptor(filePath, false);
+  }
+  const attempt = openNonblockingDescriptor(filePath);
+  // A flagged failure falls back to the plain open, which attributes it.
+  return 'opened' in attempt ? attempt.opened : openPlainDescriptor(filePath, true);
+};
+
+/** One bounded-read open outcome; `fd` null means nothing was opened. */
+type BoundedOpen = { fd: number | null; absent: boolean; error: string | null };
+
+/** Whether an fs error means the path does not exist (ENOENT). */
+const isMissingFileError = (error: unknown): boolean =>
+  (error as NodeJS.ErrnoException).code === 'ENOENT';
+
+/**
+ * Whether the bounded read tries the non-blocking open: the test
+ * override or the FR-131 probe allows it, and the runtime defines the
+ * `O_NONBLOCK` constant.
+ */
+const nonblockingOpenEnabled = (): boolean =>
+  (boundedReadState.forceOpenNonblocking ?? boundedReadState.openNonblocking) &&
+  typeof fs.constants.O_NONBLOCK === 'number';
+
+/**
+ * The flagged (`O_NONBLOCK`) open. An absent file is the file's own
+ * answer — the flagged open reached the filesystem — so it is an
+ * outcome; any other failure is returned for the plain-open fallback.
+ */
+const openNonblockingDescriptor = (
   filePath: string
-): { fd: number | null; absent: boolean; error: string | null } => {
-  const forced = boundedReadState.forceOpenNonblocking;
-  const nonblocking =
-    (forced ?? boundedReadState.openNonblocking) &&
-    typeof fs.constants.O_NONBLOCK === 'number';
-  let flaggedFailure: unknown = null;
-  if (nonblocking) {
-    try {
-      return {
+): { opened: BoundedOpen } | { failure: unknown } => {
+  try {
+    return {
+      opened: {
         fd: fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK),
         absent: false,
         error: null,
-      };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        // The flagged open reached the filesystem and answered the
-        // path: absence is a file outcome, not a flag rejection.
-        return { fd: null, absent: true, error: null };
-      }
-      flaggedFailure = error;
-    }
+      },
+    };
+  } catch (error) {
+    return isMissingFileError(error) ? { opened: { fd: null, absent: true, error: null } } : { failure: error };
   }
+};
+
+/**
+ * The plain open, directly or as the fallback after a flagged failure
+ * (`flaggedFailed`). When the plain open reaches the filesystem where
+ * the flagged one failed, the runtime rejects the flag (FR-131), not
+ * the file, so the probe is demoted.
+ */
+const openPlainDescriptor = (filePath: string, flaggedFailed: boolean): BoundedOpen => {
   try {
     const fd = fs.openSync(filePath, fs.constants.O_RDONLY);
-    // The plain open answered where the flagged one failed: the runtime
-    // rejects the flag (FR-131), not the file.
-    if (flaggedFailure !== null) demoteNonblockingOpen();
+    if (flaggedFailed) demoteNonblockingOpen();
     return { fd, absent: false, error: null };
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      if (flaggedFailure !== null) demoteNonblockingOpen();
-      return { fd: null, absent: true, error: null };
-    }
-    // The plain open's error is the file's own answer whether the
-    // flagged failure was the flag or the file; report it and leave the
-    // probe untouched — the failure cannot be attributed.
+    return plainOpenFailure(error, flaggedFailed);
+  }
+};
+
+/**
+ * Maps a plain-open failure to its outcome. Absence still demotes the
+ * probe after a flagged failure (the plain open reached the
+ * filesystem). Any other error is the file's own answer whether the
+ * flagged failure was the flag or the file; it is reported and the
+ * probe left untouched — the failure cannot be attributed.
+ */
+const plainOpenFailure = (error: unknown, flaggedFailed: boolean): BoundedOpen => {
+  if (!isMissingFileError(error)) {
     return { fd: null, absent: false, error: errorText(error) };
   }
+  if (flaggedFailed) demoteNonblockingOpen();
+  return { fd: null, absent: true, error: null };
 };
 
 /**
@@ -4402,110 +4437,141 @@ export type V2AdapterEvent =
  *        reads a narrow, structurally-validated slice.
  */
 export function v2EventToV1Event(v2Event: unknown): V2AdapterEvent | null {
-  if (typeof v2Event !== 'object' || v2Event === null) {
-    return null;
-  }
-  const event = v2Event as { type?: unknown; created?: unknown; data?: unknown };
-  if (typeof event.type !== 'string') {
-    return null;
-  }
-  const data = isPlainObject(event.data) ? event.data : {};
-  switch (event.type) {
-    case 'session.created': {
-      if (typeof data.sessionID !== 'string') {
-        return null;
-      }
-      return {
-        type: 'session.created',
-        properties: {
-          info: {
-            id: data.sessionID,
-            ...(typeof data.title === 'string' ? { title: data.title } : {}),
-            ...(typeof data.parentID === 'string' ? { parentID: data.parentID } : {}),
-          },
-        },
-      };
-    }
-    case 'session.renamed': {
-      if (typeof data.sessionID !== 'string') {
-        return null;
-      }
-      return {
-        type: 'session.updated',
-        properties: {
-          info: {
-            id: data.sessionID,
-            ...(typeof data.title === 'string' ? { title: data.title } : {}),
-          },
-        },
-      };
-    }
-    case 'session.deleted': {
-      if (typeof data.sessionID !== 'string') {
-        return null;
-      }
-      return { type: 'session.deleted', properties: { info: { id: data.sessionID } } };
-    }
-    case 'session.idle': {
-      if (typeof data.sessionID !== 'string') {
-        return null;
-      }
-      return { type: 'session.idle', properties: { sessionID: data.sessionID } };
-    }
-    // The v1 idle semantics (text tool-call recovery, command-end
-    // bookkeeping) ride the completed-turn event: a `run` host exits
-    // within milliseconds of it, long before the bus `session.idle`
-    // above would fire. recoverTextToolCall dedupes per message, so a
-    // host that fires both maps to one correction, not two.
-    case 'session.execution.succeeded': {
-      if (typeof data.sessionID !== 'string') {
-        return null;
-      }
-      return { type: 'session.idle', properties: { sessionID: data.sessionID } };
-    }
-    case 'session.status': {
-      if (typeof data.sessionID !== 'string') {
-        return null;
-      }
-      const status = isPlainObject(data.status) ? data.status : {};
-      return {
-        type: 'session.status',
-        properties: {
-          sessionID: data.sessionID,
-          status: { type: typeof status.type === 'string' ? status.type : '' },
-        },
-      };
-    }
-    case 'session.reasoning.ended': {
-      if (
-        typeof data.sessionID !== 'string' ||
-        typeof data.assistantMessageID !== 'string' ||
-        typeof data.text !== 'string'
-      ) {
-        return null;
-      }
-      const ordinal = typeof data.ordinal === 'number' && Number.isFinite(data.ordinal) ? data.ordinal : 0;
-      const ended = typeof event.created === 'number' ? event.created : Date.now();
-      return {
-        type: 'message.part.updated',
-        properties: {
-          part: {
-            type: 'reasoning',
-            // Ordinal-keyed id: the completed-parts bookkeeping in the
-            // shared handler dedupes on the part id within a message.
-            id: `r${ordinal}`,
-            sessionID: data.sessionID,
-            messageID: data.assistantMessageID,
-            time: { start: ended, end: ended },
-            text: data.text,
-          },
-        },
-      };
-    }
-    default:
-      return null;
-  }
+  const event = objectOrEmpty(v2Event);
+  const translate = ownEntry(V2_EVENT_TRANSLATORS, event.type);
+  return translate === undefined ? null : translate(recordOrEmpty(event.data), event);
 }
+
+/**
+ * Whether a value is a non-null object — arrays included, unlike
+ * `isPlainObject`: the v2 adapters' tolerant reads only need property
+ * access. Pure.
+ */
+const isObjectLike = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null;
+
+/** The value when it is a non-null object, else an empty record. Pure. */
+const objectOrEmpty = (value: unknown): Record<string, unknown> => (isObjectLike(value) ? value : {});
+
+/** The value when it is a plain object, else an empty record. Pure. */
+const recordOrEmpty = (value: unknown): Record<string, unknown> => (isPlainObject(value) ? value : {});
+
+/** The value when it is a string, else the empty string. Pure. */
+const stringOrEmpty = (value: unknown): string => (typeof value === 'string' ? value : '');
+
+/** Whether a value is a non-empty string. Pure. */
+const isNonEmptyString = (value: unknown): value is string => typeof value === 'string' && value !== '';
+
+/**
+ * `{ [key]: value }` when the value is a string, else `{}` — the
+ * optional-field spread the v2 translations use so an absent or
+ * malformed field stays absent rather than arriving as undefined. Pure.
+ */
+const stringField = <K extends string>(key: K, value: unknown): Partial<Record<K, string>> =>
+  typeof value === 'string' ? ({ [key]: value } as Record<K, string>) : {};
+
+/** `{ [key]: value }` when the value is defined, else `{}`. Pure. */
+const definedField = <K extends string, V>(key: K, value: V | undefined): Partial<Record<K, V>> =>
+  value === undefined ? {} : ({ [key]: value } as Record<K, V>);
+
+/**
+ * The table entry an own string key names, or undefined — a lookup
+ * that never reaches `Object.prototype` (`toString`, `constructor`)
+ * for a host-supplied key. Pure.
+ */
+const ownEntry = <T>(table: Readonly<Record<string, T>>, key: unknown): T | undefined =>
+  typeof key === 'string' && Object.hasOwn(table, key) ? table[key] : undefined;
+
+/**
+ * The listed fields when every one is a string, else null — the
+ * required-field check each v2 event translation starts with. Pure.
+ */
+const requiredStrings = <K extends string>(
+  data: Record<string, unknown>,
+  keys: readonly K[]
+): Record<K, string> | null => (keys.every((key) => typeof data[key] === 'string') ? (data as Record<K, string>) : null);
+
+/**
+ * Builds a v1 event from the event data's `sessionID`, or null when it
+ * is not a string. Pure.
+ */
+const withSessionID = (
+  data: Record<string, unknown>,
+  build: (sessionID: string) => V2AdapterEvent
+): V2AdapterEvent | null => {
+  const fields = requiredStrings(data, ['sessionID']);
+  return fields === null ? null : build(fields.sessionID);
+};
+
+/** The v1 idle event for one session. Pure. */
+const v1IdleEvent = (sessionID: string): V2AdapterEvent => ({ type: 'session.idle', properties: { sessionID } });
+
+/** A finite reasoning ordinal, or 0. Pure. */
+const reasoningOrdinal = (ordinal: unknown): number =>
+  typeof ordinal === 'number' && Number.isFinite(ordinal) ? ordinal : 0;
+
+/**
+ * Completed reasoning (`session.reasoning.ended`) → the v1 reasoning
+ * part the shared handler audits. Pure apart from the `Date.now()`
+ * fallback for an event without a creation time.
+ */
+const reasoningEndedToPart = (data: Record<string, unknown>, event: Record<string, unknown>): V2AdapterEvent | null => {
+  const fields = requiredStrings(data, ['sessionID', 'assistantMessageID', 'text']);
+  if (fields === null) {
+    return null;
+  }
+  const ended = typeof event.created === 'number' ? event.created : Date.now();
+  return {
+    type: 'message.part.updated',
+    properties: {
+      part: {
+        type: 'reasoning',
+        // Ordinal-keyed id: the completed-parts bookkeeping in the
+        // shared handler dedupes on the part id within a message.
+        id: `r${reasoningOrdinal(data.ordinal)}`,
+        sessionID: fields.sessionID,
+        messageID: fields.assistantMessageID,
+        time: { start: ended, end: ended },
+        text: fields.text,
+      },
+    },
+  };
+};
+
+/**
+ * Per-type v2 → v1 event translations; a v2 type missing here has no v1
+ * counterpart and is dropped. Each receives the event's `data` (an
+ * empty record when absent or malformed) and the event itself.
+ */
+const V2_EVENT_TRANSLATORS: Readonly<
+  Record<string, (data: Record<string, unknown>, event: Record<string, unknown>) => V2AdapterEvent | null>
+> = {
+  'session.created': (data) =>
+    withSessionID(data, (id) => ({
+      type: 'session.created',
+      properties: { info: { id, ...stringField('title', data.title), ...stringField('parentID', data.parentID) } },
+    })),
+  'session.renamed': (data) =>
+    withSessionID(data, (id) => ({
+      type: 'session.updated',
+      properties: { info: { id, ...stringField('title', data.title) } },
+    })),
+  'session.deleted': (data) =>
+    withSessionID(data, (id) => ({ type: 'session.deleted', properties: { info: { id } } })),
+  'session.idle': (data) => withSessionID(data, v1IdleEvent),
+  // The v1 idle semantics (text tool-call recovery, command-end
+  // bookkeeping) ride the completed-turn event: a `run` host exits
+  // within milliseconds of it, long before the bus `session.idle`
+  // above would fire. recoverTextToolCall dedupes per message, so a
+  // host that fires both maps to one correction, not two.
+  'session.execution.succeeded': (data) => withSessionID(data, v1IdleEvent),
+  'session.status': (data) =>
+    withSessionID(data, (sessionID) => ({
+      type: 'session.status',
+      properties: { sessionID, status: { type: stringOrEmpty(recordOrEmpty(data.status).type) } },
+    })),
+  'session.reasoning.ended': reasoningEndedToPart,
+};
 
 /**
  * Derived v1 hook payload types (the `V1Event` precedent above):
@@ -4546,22 +4612,11 @@ export interface V2PromptDispatch {
  * yield null — skip, never throw (FR-005). Pure.
  */
 export function v2PromptToV1Calls(v2Event: unknown): V2PromptDispatch | null {
-  if (typeof v2Event !== 'object' || v2Event === null) {
+  const prompt = v2PromptText(v2Event);
+  if (prompt === null) {
     return null;
   }
-  const { sessionID, prompt } = v2Event as { sessionID?: unknown; prompt?: unknown };
-  if (typeof sessionID !== 'string' || sessionID === '' || !isPlainObject(prompt)) {
-    return null;
-  }
-  const { text } = prompt as { text?: unknown };
-  if (typeof text !== 'string') {
-    return null;
-  }
-  // Command-goal parsing: only a LEADING slash token names the task
-  // command — mid-text slashes are prose. normalizeCommand (guard
-  // profiles) strips the slashes; a bare `/` parses to no command.
-  const firstToken = text.trim().split(/\s+/)[0] ?? '';
-  const commandName = firstToken.startsWith('/') ? normalizeCommand(firstToken) : '';
+  const { sessionID, text } = prompt;
   // The shared chat.message handler reads only `message.role` and the
   // text parts: the v1 message identity fields (id, sessionID, time,
   // agent, part messageID) never reach it, and v2 exposes none of them
@@ -4575,12 +4630,35 @@ export function v2PromptToV1Calls(v2Event: unknown): V2PromptDispatch | null {
       parts: [{ type: 'text', text }],
     } as unknown as V1ChatMessageOutput,
   };
-  return {
-    command:
-      commandName !== '' ? ({ command: commandName, sessionID, arguments: '' } satisfies V1CommandBeforeInput) : null,
-    chat,
-  };
+  return { command: slashCommandInput(slashCommandName(text), sessionID), chat };
 }
+
+/**
+ * The session and prompt text of one v2 prompt event, or null when the
+ * session is missing or empty or the prompt carries no string text.
+ * Pure.
+ */
+const v2PromptText = (v2Event: unknown): { sessionID: string; text: string } | null => {
+  const { sessionID, prompt } = objectOrEmpty(v2Event);
+  const { text } = recordOrEmpty(prompt);
+  return isNonEmptyString(sessionID) && typeof text === 'string' ? { sessionID, text } : null;
+};
+
+/**
+ * Command-goal parsing: only a LEADING slash token names the task
+ * command — mid-text slashes are prose. normalizeCommand (guard
+ * profiles) strips the slashes; a bare `/` parses to no command. Pure.
+ *
+ * @returns The command name, or '' when the prompt names none.
+ */
+const slashCommandName = (text: string): string => {
+  const firstToken = text.trim().split(/\s+/)[0] ?? '';
+  return firstToken.startsWith('/') ? normalizeCommand(firstToken) : '';
+};
+
+/** The v1 `command.execute.before` input for a command name, or null for none. Pure. */
+const slashCommandInput = (commandName: string, sessionID: string): V1CommandBeforeInput | null =>
+  commandName !== '' ? ({ command: commandName, sessionID, arguments: '' } satisfies V1CommandBeforeInput) : null;
 
 /**
  * The per-session standing one v2 context event carries (FR-132, design
@@ -4605,25 +4683,21 @@ export interface V2SessionStanding {
  * shared handler only assigns when present). Pure.
  */
 export function v2ContextToStanding(v2Event: unknown): V2SessionStanding | null {
-  if (typeof v2Event !== 'object' || v2Event === null) {
+  const { sessionID, agent, model } = objectOrEmpty(v2Event);
+  if (!isNonEmptyString(sessionID)) {
     return null;
   }
-  const { sessionID, agent, model } = v2Event as { sessionID?: unknown; agent?: unknown; model?: unknown };
-  if (typeof sessionID !== 'string' || sessionID === '') {
-    return null;
-  }
-  const standing: V2SessionStanding = { sessionID };
-  if (typeof agent === 'string' && agent !== '') {
-    standing.agent = agent;
-  }
-  const ref = isPlainObject(model) ? model : undefined;
-  const providerID = ref?.providerID;
-  const id = ref?.id;
-  if (typeof providerID === 'string' && providerID !== '' && typeof id === 'string' && id !== '') {
-    standing.modelIdentity = { providerID, modelID: id };
-  }
-  return standing;
+  return { sessionID, ...(isNonEmptyString(agent) ? { agent } : {}), ...standingModelIdentity(model) };
 }
+
+/**
+ * `{ modelIdentity }` from a v2 Model.Ref (`{providerID, id,
+ * variant?}`) when both ids are non-empty strings, else `{}`. Pure.
+ */
+const standingModelIdentity = (model: unknown): Pick<V2SessionStanding, 'modelIdentity'> => {
+  const { providerID, id } = recordOrEmpty(model);
+  return isNonEmptyString(providerID) && isNonEmptyString(id) ? { modelIdentity: { providerID, modelID: id } } : {};
+};
 
 /**
  * Minimal v1 message view the shared audit, steer, and recovery paths
@@ -4654,29 +4728,23 @@ export interface V1MessageView {
  *        non-array value yields no parts.
  * @returns The translated view parts, in order.
  */
-const translateV2ContentParts = (content: unknown): V1MessageView['parts'] => {
-  const parts: V1MessageView['parts'] = [];
-  if (!Array.isArray(content)) {
-    return parts;
-  }
-  for (const rawPart of content) {
-    if (typeof rawPart !== 'object' || rawPart === null) {
-      continue;
-    }
-    const part = rawPart as Record<string, unknown>;
-    if (part.type === 'text' && typeof part.text === 'string') {
-      parts.push({ type: 'text', text: part.text });
-    } else if (part.type === 'reasoning' && typeof part.text === 'string') {
-      parts.push({ type: 'reasoning', text: part.text });
-    } else if (part.type === 'tool' && typeof part.id === 'string') {
-      parts.push({
-        type: 'tool',
-        callID: part.id,
-        ...(typeof part.name === 'string' ? { tool: part.name } : {}),
-      });
-    }
-  }
-  return parts;
+const translateV2ContentParts = (content: unknown): V1MessageView['parts'] =>
+  Array.isArray(content) ? content.flatMap(translateV2ContentPart) : [];
+
+/** One v2 content part → zero or one v1 view parts (unknown types drop). Pure. */
+const translateV2ContentPart = (rawPart: unknown): V1MessageView['parts'] => {
+  const part = objectOrEmpty(rawPart);
+  const translate = ownEntry(V2_CONTENT_PART_TRANSLATORS, part.type);
+  return translate === undefined ? [] : translate(part);
+};
+
+/** Per-type v2 content-part translations; a malformed part drops. */
+const V2_CONTENT_PART_TRANSLATORS: Readonly<
+  Record<string, (part: Record<string, unknown>) => V1MessageView['parts']>
+> = {
+  text: (part) => (typeof part.text === 'string' ? [{ type: 'text', text: part.text }] : []),
+  reasoning: (part) => (typeof part.text === 'string' ? [{ type: 'reasoning', text: part.text }] : []),
+  tool: (part) => (typeof part.id === 'string' ? [{ type: 'tool', callID: part.id, ...stringField('tool', part.name) }] : []),
 };
 
 /**
@@ -4691,51 +4759,65 @@ const translateV2ContentParts = (content: unknown): V1MessageView['parts'] => {
  *        audit prompts by it.
  */
 export function translateV2Messages(messages: unknown, sessionID: string): V1MessageView[] {
-  if (!Array.isArray(messages)) {
-    return [];
-  }
-  const views: V1MessageView[] = [];
-  for (const raw of messages) {
-    if (typeof raw !== 'object' || raw === null) {
-      continue;
-    }
-    const message = raw as Record<string, unknown>;
-    // v2's context stream interleaves turn-boundary markers
-    // (`{type: 'idle', outcome}`, one per completed turn) with the real
-    // messages. v1's session.messages never carried them, and every
-    // consumer of this translation reads "the session's messages" — a
-    // trailing marker would hide the last real message from the
-    // last-turn assessments — so the markers drop here.
-    if (message.type === 'idle') {
-      continue;
-    }
-    const id = typeof message.id === 'string' ? message.id : undefined;
-    const base = { ...(id !== undefined ? { id } : {}), sessionID };
-    const type = typeof message.type === 'string' ? message.type : 'user';
-    if (type === 'assistant') {
-      const model = isPlainObject(message.model) ? message.model : {};
-      views.push({
-        info: {
-          ...base,
-          role: 'assistant',
-          ...(typeof model.providerID === 'string' ? { providerID: model.providerID } : {}),
-          ...(typeof model.id === 'string' ? { modelID: model.id } : {}),
-          ...(typeof message.agent === 'string' ? { agent: message.agent } : {}),
-        },
-        parts: translateV2ContentParts(message.content),
-      });
-    } else if (type === 'user' || type === 'synthetic') {
-      const text = typeof message.text === 'string' ? message.text : '';
-      views.push({
-        info: { ...base, role: 'user' },
-        parts: text === '' ? [] : [{ type: 'text', text }],
-      });
-    } else {
-      views.push({ info: { ...base, role: type }, parts: [] });
-    }
-  }
-  return views;
+  return Array.isArray(messages)
+    ? messages.filter(isV2ConversationMessage).map((message) => translateV2Message(message, sessionID))
+    : [];
 }
+
+/**
+ * Whether one v2 context entry is a real message. v2's context stream
+ * interleaves turn-boundary markers (`{type: 'idle', outcome}`, one per
+ * completed turn) with the real messages. v1's session.messages never
+ * carried them, and every consumer of this translation reads "the
+ * session's messages" — a trailing marker would hide the last real
+ * message from the last-turn assessments — so the markers drop, as do
+ * non-object entries. Pure.
+ */
+const isV2ConversationMessage = (raw: unknown): raw is Record<string, unknown> =>
+  isObjectLike(raw) && raw.type !== 'idle';
+
+/**
+ * One v2 message → its v1 view. A missing type reads as a user
+ * message; a type with no translation keeps its type as the role and
+ * carries no parts. Pure.
+ */
+const translateV2Message = (message: Record<string, unknown>, sessionID: string): V1MessageView => {
+  const type = typeof message.type === 'string' ? message.type : 'user';
+  const base = { ...stringField('id', message.id), sessionID };
+  const view = ownEntry(V2_MESSAGE_VIEWS, type);
+  return view === undefined ? { info: { ...base, role: type }, parts: [] } : view(message, base);
+};
+
+/** The identity fields every translated view carries. */
+type V1ViewBase = { id?: string; sessionID: string };
+
+/** A v2 assistant message → its v1 view: model, agent, and content parts. Pure. */
+const assistantMessageView = (message: Record<string, unknown>, base: V1ViewBase): V1MessageView => {
+  const model = recordOrEmpty(message.model);
+  return {
+    info: {
+      ...base,
+      role: 'assistant',
+      ...stringField('providerID', model.providerID),
+      ...stringField('modelID', model.id),
+      ...stringField('agent', message.agent),
+    },
+    parts: translateV2ContentParts(message.content),
+  };
+};
+
+/** A v2 user or synthetic message → a v1 user view with its text part. Pure. */
+const userMessageView = (message: Record<string, unknown>, base: V1ViewBase): V1MessageView => {
+  const text = stringOrEmpty(message.text);
+  return { info: { ...base, role: 'user' }, parts: text === '' ? [] : [{ type: 'text', text }] };
+};
+
+/** Per-type v2 message translations. */
+const V2_MESSAGE_VIEWS: Readonly<Record<string, (message: Record<string, unknown>, base: V1ViewBase) => V1MessageView>> = {
+  assistant: assistantMessageView,
+  user: userMessageView,
+  synthetic: userMessageView,
+};
 
 /**
  * Flattens a v2 tool result (`Tool.Result`: string content, content
@@ -4743,42 +4825,38 @@ export function translateV2Messages(messages: unknown, sessionID: string): V1Mes
  * after-hook record expects. Pure.
  */
 export function v2ToolResultOutput(result: unknown): string {
-  if (typeof result !== 'object' || result === null) {
-    return typeof result === 'string' ? result : '';
-  }
-  const record = result as Record<string, unknown>;
-  if (typeof record.content === 'string') {
-    return record.content;
-  }
-  if (Array.isArray(record.content)) {
-    const texts: string[] = [];
-    for (const part of record.content) {
-      if (isPlainObject(part) && part.type === 'text' && typeof part.text === 'string') {
-        texts.push(part.text);
-      }
-    }
-    return texts.join('');
-  }
-  if (typeof record.output === 'string') {
-    return record.output;
-  }
-  return '';
+  return isObjectLike(result) ? toolResultText(result) : stringOrEmpty(result);
 }
+
+/** The text of a `Tool.Result` object: its content, else its raw output, else ''. Pure. */
+const toolResultText = (record: Record<string, unknown>): string =>
+  toolResultContentText(record.content) ?? stringOrEmpty(record.output);
+
+/** String content as-is, a content-part array's joined text, else null. Pure. */
+const toolResultContentText = (content: unknown): string | null =>
+  typeof content === 'string' ? content : Array.isArray(content) ? joinTextParts(content) : null;
+
+/** Whether a value is a `{type: 'text', text: string}` part. Pure. */
+const isTextPart = (part: unknown): part is { type: 'text'; text: string } =>
+  isPlainObject(part) && part.type === 'text' && typeof part.text === 'string';
+
+/** Concatenates the text parts of a content array, in order. Pure. */
+const joinTextParts = (parts: unknown[]): string =>
+  parts
+    .filter(isTextPart)
+    .map((part) => part.text)
+    .join('');
+
+/** Whether a value is a text part with non-empty text. Pure. */
+const isNonEmptyTextPart = (part: unknown): part is { type: 'text'; text: string } =>
+  isTextPart(part) && part.text !== '';
 
 /**
  * First non-empty text part of a v1 prompt body — the prompt text the
  * side-session call sites put into `body.parts`. Private.
  */
 function firstTextOfParts(parts: unknown): string | null {
-  if (!Array.isArray(parts)) {
-    return null;
-  }
-  for (const part of parts) {
-    if (isPlainObject(part) && part.type === 'text' && typeof part.text === 'string' && part.text !== '') {
-      return part.text;
-    }
-  }
-  return null;
+  return Array.isArray(parts) ? (parts.find(isNonEmptyTextPart)?.text ?? null) : null;
 }
 
 /**
@@ -4870,27 +4948,69 @@ interface V1ClientFacade {
  */
 function writeV2LogEntry(body: unknown): void {
   try {
-    const entry = isPlainObject(body) ? body : {};
-    const service = typeof entry.service === 'string' && entry.service !== '' ? entry.service : PLUGIN_ID;
-    const message =
-      typeof entry.message === 'string'
-        ? entry.message
-        : Object.keys(entry).length > 0
-          ? JSON.stringify(entry)
-          : '(no message)';
-    const extra = entry.extra === undefined || entry.extra === null ? '' : ` ${JSON.stringify(entry.extra)}`;
-    const line = `[${service}] ${message}${extra}`;
-    if (entry.level === 'error') {
-      console.error(line);
-    } else if (entry.level === 'warn') {
-      console.warn(line);
-    } else {
-      console.log(line);
-    }
+    const entry = recordOrEmpty(body);
+    (ownEntry(V2_LOG_WRITERS, entry.level) ?? writeV2LogInfo)(v2LogLine(entry));
   } catch {
     // Absorbed like a rejected POST (FR-053): logging never surfaces.
   }
 }
+
+/** The console line for one log entry: `[service] message extra`. Pure. */
+const v2LogLine = (entry: Record<string, unknown>): string =>
+  `[${isNonEmptyString(entry.service) ? entry.service : PLUGIN_ID}] ${v2LogMessage(entry)}${v2LogExtra(entry.extra)}`;
+
+/** The entry's message; an entry without one prints as JSON, an empty one as a placeholder. Pure. */
+const v2LogMessage = (entry: Record<string, unknown>): string =>
+  typeof entry.message === 'string'
+    ? entry.message
+    : Object.keys(entry).length > 0
+      ? JSON.stringify(entry)
+      : '(no message)';
+
+/** The entry's `extra` as a JSON suffix, or '' when absent. Pure. */
+const v2LogExtra = (extra: unknown): string =>
+  extra === undefined || extra === null ? '' : ` ${JSON.stringify(extra)}`;
+
+/** Writes an info-level (or unknown-level) log line to stdout. */
+const writeV2LogInfo = (line: string): void => console.log(line);
+
+/** Console writers for the levels that do not go to stdout. */
+const V2_LOG_WRITERS: Readonly<Record<string, (line: string) => void>> = {
+  error: (line) => console.error(line),
+  warn: (line) => console.warn(line),
+};
+
+/** The v1 session-info envelope for one v2 session info. Pure. */
+const v1SessionInfoEnvelope = (info: {
+  id: string;
+  parentID?: string | null;
+}): { data: { id?: string; parentID?: string | null } } => ({
+  data: { id: info.id, ...definedField('parentID', info.parentID) },
+});
+
+/**
+ * Whether a v1 prompt body's model pin names both ids as strings.
+ * Pure.
+ */
+const isV1ModelPin = (model: unknown): model is { providerID: string; modelID: string } =>
+  isPlainObject(model) && typeof model.providerID === 'string' && typeof model.modelID === 'string';
+
+/**
+ * The v2 Model.Ref for a v1 prompt body's model pin (and variant), or
+ * null when the body pins none. Pure.
+ */
+const v2ModelRefFor = (
+  body: V1FacadePromptCall['body']
+): { providerID: string; id: string; variant?: string } | null => {
+  const model = body?.model;
+  return isV1ModelPin(model)
+    ? { providerID: model.providerID, id: model.modelID, ...stringField('variant', body?.variant) }
+    : null;
+};
+
+/** The last assistant view in a session's translated messages, if any. Pure. */
+const lastAssistantView = (messages: V1MessageView[]): V1MessageView | undefined =>
+  [...messages].reverse().find((message) => message.info.role === 'assistant');
 
 /**
  * Builds the v1 `PluginInput.client` facade over the v2 `ctx` domains.
@@ -4898,17 +5018,22 @@ function writeV2LogEntry(body: unknown): void {
  */
 function createV2ClientFacade(ctx: Plugin.Context): V1ClientFacade {
   const directory = ctx.location.directory;
+  /** The session's last assistant message, as v1's synchronous prompt reply. */
+  const readReply = async (sessionID: string): Promise<{ data?: V1MessageView }> => {
+    const reply = lastAssistantView(translateV2Messages(await ctx.session.context({ sessionID }), sessionID));
+    return reply === undefined ? {} : { data: reply };
+  };
   const session = {
     create: async (call: V1FacadeCreateCall): Promise<{ data?: { id?: string; parentID?: string | null } }> => {
       const info = await ctx.session.create({
-        ...(call.body?.title !== undefined ? { title: call.body.title } : {}),
-        ...(call.body?.parentID !== undefined ? { parentID: call.body.parentID } : {}),
+        ...definedField('title', call.body?.title),
+        ...definedField('parentID', call.body?.parentID),
         // v1 created side sessions in the plugin's project directory
         // (`query.directory` was always `input.directory`); v2 keeps that
         // anchor via the create location.
         location: { directory: call.query?.directory ?? directory },
       });
-      return { data: { id: info.id, ...(info.parentID !== undefined ? { parentID: info.parentID } : {}) } };
+      return v1SessionInfoEnvelope(info);
     },
     delete: async (call: V1FacadeIdCall): Promise<V1FacadeErrorEnvelope> => {
       try {
@@ -4928,10 +5053,8 @@ function createV2ClientFacade(ctx: Plugin.Context): V1ClientFacade {
         return { error: { message: errorText(error) } };
       }
     },
-    get: async (call: V1FacadeIdCall): Promise<{ data?: { id?: string; parentID?: string | null } }> => {
-      const info = await ctx.session.get({ sessionID: call.path.id });
-      return { data: { id: info.id, ...(info.parentID !== undefined ? { parentID: info.parentID } : {}) } };
-    },
+    get: async (call: V1FacadeIdCall): Promise<{ data?: { id?: string; parentID?: string | null } }> =>
+      v1SessionInfoEnvelope(await ctx.session.get({ sessionID: call.path.id })),
     messages: async (call: V1FacadeMessagesCall): Promise<{ data?: V1MessageView[] }> => {
       const raw = await ctx.session.context({ sessionID: call.path.id });
       const all = translateV2Messages(raw, call.path.id);
@@ -4943,16 +5066,9 @@ function createV2ClientFacade(ctx: Plugin.Context): V1ClientFacade {
       const sessionID = call.path.id;
       // v1 pinned the side-session model per prompt; v2 prompts carry no
       // model, so the pin moves to session model selection.
-      const model = call.body?.model;
-      if (model !== undefined && typeof model.providerID === 'string' && typeof model.modelID === 'string') {
-        await ctx.session.switchModel({
-          sessionID,
-          model: {
-            providerID: model.providerID,
-            id: model.modelID,
-            ...(typeof call.body?.variant === 'string' ? { variant: call.body.variant } : {}),
-          },
-        });
+      const model = v2ModelRefFor(call.body);
+      if (model !== null) {
+        await ctx.session.switchModel({ sessionID, model });
       }
       const text = firstTextOfParts(call.body?.parts);
       if (text === null) {
@@ -4962,14 +5078,7 @@ function createV2ClientFacade(ctx: Plugin.Context): V1ClientFacade {
       // v1 resolved prompt() with the completed reply; v2 resolves at
       // admission, so wait for the turn to settle before reading it.
       await ctx.session.wait({ sessionID });
-      const raw = await ctx.session.context({ sessionID });
-      const messages = translateV2Messages(raw, sessionID);
-      for (let i = messages.length - 1; i >= 0; i -= 1) {
-        if (messages[i].info.role === 'assistant') {
-          return { data: messages[i] };
-        }
-      }
-      return {};
+      return readReply(sessionID);
     },
     promptAsync: async (call: V1FacadePromptCall): Promise<V1FacadeErrorEnvelope> => {
       const text = firstTextOfParts(call.body?.parts);
@@ -5018,6 +5127,34 @@ function createV2ClientFacade(ctx: Plugin.Context): V1ClientFacade {
   };
 }
 
+/** The v1 tool context type a console tool's `execute` receives. */
+type V1ToolContext = Parameters<ToolDefinition['execute']>[1];
+
+/**
+ * Synthesizes the v1 ToolContext from v2's tool context: v2 drops
+ * `directory`, `worktree`, `abort`, `metadata`, and `ask`, and the
+ * console tools read only `sessionID`. Pure.
+ */
+const v1ToolContextFor = (
+  context: { sessionID: string; messageID?: string; agent?: string; signal?: AbortSignal },
+  directory: string
+): V1ToolContext => ({
+  sessionID: context.sessionID,
+  messageID: stringOrEmpty(context.messageID),
+  agent: stringOrEmpty(context.agent),
+  directory,
+  worktree: directory,
+  abort: context.signal ?? new AbortController().signal,
+  metadata: () => undefined,
+  ask: async () => undefined,
+});
+
+/** Maps a v1 ToolResult onto v2's `{content, metadata}` result. Pure. */
+const v2ToolResultFrom = (
+  result: Awaited<ReturnType<ToolDefinition['execute']>>
+): { content: string; metadata?: Record<string, unknown> } =>
+  typeof result === 'string' ? { content: result } : { content: result.output, ...definedField('metadata', result.metadata) };
+
 /**
  * Converts one v1 console tool definition into the v2 `editor.add`
  * shape. The zod args become a JSON schema (the one ValueSchema branch
@@ -5052,25 +5189,13 @@ function v1ToolToV2Definition(
     // interface, which would not satisfy the JsonSchema index
     // signature without it.
     input: { ...tool.schema.toJSONSchema(tool.schema.object(definition.args)) } as Record<string, unknown>,
-    execute: async (args, context) => {
-      const result = await definition.execute(args as Parameters<typeof definition.execute>[0], {
-        sessionID: context.sessionID,
-        messageID: typeof context.messageID === 'string' ? context.messageID : '',
-        agent: typeof context.agent === 'string' ? context.agent : '',
-        directory,
-        worktree: directory,
-        abort: context.signal ?? new AbortController().signal,
-        metadata: () => undefined,
-        ask: async () => undefined,
-      });
-      if (typeof result === 'string') {
-        return { content: result };
-      }
-      return {
-        content: result.output,
-        ...(result.metadata !== undefined ? { metadata: result.metadata } : {}),
-      };
-    },
+    execute: async (args, context) =>
+      v2ToolResultFrom(
+        await definition.execute(
+          args as Parameters<typeof definition.execute>[0],
+          v1ToolContextFor(context, directory)
+        )
+      ),
   };
 }
 
@@ -5195,39 +5320,70 @@ async function registerContextStandingAndMemo(
     return;
   }
   await register(V2_CONTEXT_SPEC, () =>
-    ctx.session.hook('context', async (event) => {
-      try {
-        const standing = v2ContextToStanding(event);
-        if (standing !== null && !isAuditorSessionId(standing.sessionID)) {
-          const state = sessionState.get(standing.sessionID);
-          if (standing.agent !== undefined) {
-            state.agent = standing.agent;
-          }
-          if (standing.modelIdentity !== undefined) {
-            state.modelIdentity = standing.modelIdentity;
-          }
-        }
-        if (typeof memoHandler !== 'function') {
-          return; // repair-only mode: standing capture only
-        }
-        const view: Array<{ info?: { sessionID?: string }; parts?: Array<{ type?: string; text?: string }> }> = [
-          { info: { sessionID: event.sessionID } },
-        ];
-        const before = view.length;
-        await (memoHandler as MessagesTransformHandler)(undefined, { messages: view });
-        for (let i = before; i < view.length; i += 1) {
-          const entry = view[i];
-          const text = entry.parts?.find((part) => part?.type === 'text')?.text;
-          if (typeof text === 'string' && text !== '') {
-            event.messages.push({ role: 'user', content: [{ type: 'text', text }] });
-          }
-        }
-      } catch (error) {
-        logger.error(`v2 adapter: session.context hook failed open: ${errorText(error)}`);
-      }
-    })
+    ctx.session.hook('context', (event) => handleV2ContextEvent(event, memoHandler, logger))
   );
 }
+
+/** One AI-SDK user message the memo injection appends to a v2 request. */
+type V2MemoMessage = { role: 'user'; content: Array<{ type: 'text'; text: string }> };
+
+/** The v1-shaped message view the memo handler reads and appends to. */
+type V2MemoView = Array<{ info?: { sessionID?: string }; parts?: Array<{ type?: string; text?: string }> }>;
+
+/**
+ * Handles one v2 context event (registration 5): records the standing
+ * in every mode, then — when the memo handler is registered — appends
+ * the memo messages to the request. Fails open with a log line.
+ */
+async function handleV2ContextEvent(
+  event: { sessionID: string; messages: { push(...items: V2MemoMessage[]): number } },
+  memoHandler: unknown,
+  logger: PluginLogger
+): Promise<void> {
+  try {
+    recordV2Standing(event);
+    if (typeof memoHandler === 'function') {
+      event.messages.push(...(await v2MemoMessages(memoHandler as MessagesTransformHandler, event.sessionID)));
+    }
+  } catch (error) {
+    logger.error(`v2 adapter: session.context hook failed open: ${errorText(error)}`);
+  }
+}
+
+/**
+ * Records the agent and model one context event carries on its
+ * session's state — never for the plugin's own side sessions. Only the
+ * fields present are assigned (`v2ContextToStanding` omits absent
+ * ones), so an earlier capture is never clobbered with empties.
+ */
+function recordV2Standing(event: unknown): void {
+  const standing = v2ContextToStanding(event);
+  if (standing === null || isAuditorSessionId(standing.sessionID)) {
+    return;
+  }
+  const { sessionID, ...fields } = standing;
+  Object.assign(sessionState.get(sessionID), fields);
+}
+
+/**
+ * Runs the v1 memo handler over a view seeded with the session ID (the
+ * shared handler derives it from the list) and returns each appended
+ * entry's text as an AI-SDK user message.
+ */
+async function v2MemoMessages(memoHandler: MessagesTransformHandler, sessionID: string): Promise<V2MemoMessage[]> {
+  const view: V2MemoView = [{ info: { sessionID } }];
+  const before = view.length;
+  await memoHandler(undefined, { messages: view });
+  return view
+    .slice(before)
+    .map(memoEntryText)
+    .filter(isNonEmptyString)
+    .map((text) => ({ role: 'user', content: [{ type: 'text', text }] }));
+}
+
+/** The text of an appended memo entry's first text part, if any. Pure. */
+const memoEntryText = (entry: V2MemoView[number]): string | undefined =>
+  entry.parts?.find((part) => part?.type === 'text')?.text;
 
 /**
  * Wires registration 6: the session prompt hook (FR-013, FR-072; task
@@ -5259,23 +5415,363 @@ async function registerPromptGoalCapture(
     return;
   }
   await register(V2_PROMPT_SPEC, () =>
-    ctx.session.hook('prompt', async (event) => {
-      try {
-        const dispatch = v2PromptToV1Calls(event);
-        if (dispatch === null) {
-          return;
-        }
-        if (dispatch.command !== null && commandHandler !== undefined) {
-          await commandHandler(dispatch.command, { parts: [] });
-        }
-        if (chatHandler !== undefined) {
-          await chatHandler(dispatch.chat.input, dispatch.chat.output);
-        }
-      } catch (error) {
-        logger.error(`v2 adapter: session.prompt hook failed open: ${errorText(error)}`);
-      }
-    })
+    ctx.session.hook('prompt', (event) => handleV2PromptEvent(event, chatHandler, commandHandler, logger))
   );
+}
+
+/** Handles one v2 prompt event (registration 6). Fails open with a log line. */
+async function handleV2PromptEvent(
+  event: unknown,
+  chatHandler: Hooks['chat.message'],
+  commandHandler: Hooks['command.execute.before'],
+  logger: PluginLogger
+): Promise<void> {
+  try {
+    const dispatch = v2PromptToV1Calls(event);
+    if (dispatch !== null) {
+      await dispatchV2Prompt(dispatch, chatHandler, commandHandler);
+    }
+  } catch (error) {
+    logger.error(`v2 adapter: session.prompt hook failed open: ${errorText(error)}`);
+  }
+}
+
+/**
+ * Fans one prompt out to the v1 hooks: the command hook first, then
+ * chat.message — v1's order.
+ */
+async function dispatchV2Prompt(
+  dispatch: V2PromptDispatch,
+  chatHandler: Hooks['chat.message'],
+  commandHandler: Hooks['command.execute.before']
+): Promise<void> {
+  if (dispatch.command !== null && commandHandler !== undefined) {
+    await commandHandler(dispatch.command, { parts: [] });
+  }
+  await chatHandler?.(dispatch.chat.input, dispatch.chat.output);
+}
+
+/**
+ * One v2 load's adapter state (FR-124): the logger (the console
+ * fallback until the facade exists, then the facade logger), the
+ * retained registrations the cleanup disposes, and the controller that
+ * stops the event pump.
+ */
+interface V2Load {
+  logger: PluginLogger;
+  readonly registrations: Array<{ dispose: () => Promise<void> }>;
+  readonly controller: AbortController;
+}
+
+/** One registration attempt: resolves to the registration to retain. */
+type V2Wire = () => Promise<{ dispose: () => Promise<void> }>;
+
+/**
+ * Bootstrap logger: until the facade exists, log lines go straight to
+ * the console fallback — v2 ctx.app carries no logging API at all, so
+ * a pre-facade failure has no other channel (FR-124 load-time entry).
+ */
+const V2_CONSOLE_LOGGER: PluginLogger = {
+  info: (message, extra) => writeV2LogEntry({ service: PLUGIN_ID, level: 'info', message, extra }),
+  warn: (message, extra) => writeV2LogEntry({ service: PLUGIN_ID, level: 'warn', message, extra }),
+  error: (message, extra) => writeV2LogEntry({ service: PLUGIN_ID, level: 'error', message, extra }),
+};
+
+/** A degradation reason cut to 300 characters for records and log lines. Pure. */
+const briefReason = (reason: string): string => (reason.length > 300 ? `${reason.slice(0, 297)}...` : reason);
+
+/**
+ * Records one degraded wiring (FR-124): an eviction-protected system
+ * report record per inactive guard, an ordinary record for the
+ * disabled convenience features, and a log line for each. Storage is
+ * the durable carrier — seeded into every supervised session's report
+ * set by `sessionState.get` — the log line is the load-time entry,
+ * and the memo repeats the records; no carrier depends on another.
+ */
+function recordWiringDegradation(load: V2Load, spec: V2WiringSpec, reason: string): void {
+  const brief = briefReason(reason);
+  const addedAt = new Date().toISOString();
+  for (const guard of spec.guards) {
+    v2DegradationRecords.push({
+      kind: 'blocker',
+      text: `supervisor: ${guard} is inactive in this session (${spec.name} wiring unavailable: ${brief})`,
+      addedAt,
+      system: true,
+    });
+    load.logger.error(`v2 adapter: ${spec.name} wiring failed — ${guard} inactive: ${brief}`);
+  }
+  if (spec.convenience.length > 0) {
+    v2DegradationRecords.push({
+      kind: 'deviation',
+      text: `supervisor: ${spec.convenience.join(', ')} disabled in this session (${spec.name} wiring unavailable: ${brief})`,
+      addedAt,
+    });
+    load.logger.warn(`v2 adapter: ${spec.name} wiring failed — ${spec.convenience.join(', ')} disabled: ${brief}`);
+  }
+}
+
+/**
+ * Registers one convenience wiring (FR-124 fail-open): a failure
+ * disables only the features that wiring carries; the others proceed
+ * (FR-005).
+ */
+async function registerConvenience(load: V2Load, spec: V2WiringSpec, wire: V2Wire): Promise<void> {
+  try {
+    load.registrations.push(await wire());
+  } catch (error) {
+    recordWiringDegradation(load, spec, errorText(error));
+  }
+}
+
+/**
+ * Registers the security wiring (FR-124): attempts every registration
+ * path in order and keeps the first that succeeds — a path's failure
+ * is not a guard going dark. Only when every path fails does it
+ * record each inactive guard and the repair deviation. The SDK pins
+ * exactly one blocking path today (`ctx.tool.hook('execute.before')`);
+ * the list is where further paths slot in if the SDK grows them.
+ */
+async function registerSecurity(load: V2Load, spec: V2WiringSpec, paths: V2Wire[]): Promise<void> {
+  for (const attempt of paths) {
+    try {
+      load.registrations.push(await attempt());
+      return;
+    } catch (error) {
+      load.logger.warn(`v2 adapter: ${spec.name} registration path failed: ${errorText(error)}`);
+    }
+  }
+  recordWiringDegradation(load, spec, 'no registration path succeeded on this host');
+}
+
+/**
+ * Facade + server boundary (FR-124): builds the v1 client facade and
+ * runs `server()` over it. A host with absent or mismatched domains
+ * must still get a resolving setup. The mode is unknowable here, so a
+ * failure records the full manifest, guards included — under-recording
+ * would tell the engineer a live guard is watching when nothing
+ * registered.
+ *
+ * @returns The v1 hooks, or null when the facade or server failed.
+ */
+async function startV2Server(ctx: Plugin.Context, load: V2Load): Promise<Hooks | null> {
+  try {
+    const facade = createV2ClientFacade(ctx);
+    // The facade's app.log writes through writeV2LogEntry, so from here
+    // every adapter- and server-level log line lands on the console.
+    load.logger = createPluginLogger(facade as unknown as PluginInput['client']);
+    // One documented cast: the facade mirrors the v1 client call sites
+    // (see V1ClientFacade); the v1 SDK's static types govern the call
+    // sites inside server(), and the v2 CI leg exercises the bridge.
+    const input = {
+      client: facade,
+      directory: ctx.location.directory,
+      // v2 exposes no per-worktree location (Location.Info carries only
+      // the directory), so the external-access root set collapses to the
+      // one root.
+      worktree: ctx.location.directory,
+    } as unknown as PluginInput;
+    return await server(input, ctx.options);
+  } catch (error) {
+    for (const spec of V2_ALL_WIRING_SPECS) {
+      recordWiringDegradation(load, spec, errorText(error));
+    }
+    return null;
+  }
+}
+
+/**
+ * Wires registration 1: bus events → the v1 `event` handler. Dispatch
+ * stays detached per event, preserving v1's fire-and-forget
+ * concurrency: a slow audit never stalls the pump. A subscribe failure
+ * degrades the convenience features the bus carries with a record, not
+ * a silent log line (FR-124).
+ */
+function wireV2EventBus(ctx: Plugin.Context, load: V2Load, eventHandler: Hooks['event']): void {
+  if (eventHandler === undefined) {
+    return;
+  }
+  try {
+    void pumpV2Events(ctx.event.subscribe({ signal: load.controller.signal }), load, eventHandler);
+  } catch (error) {
+    recordWiringDegradation(load, V2_BUS_SPEC, errorText(error));
+  }
+}
+
+/** Pumps the v2 event stream into the v1 handler until it ends or fails. */
+async function pumpV2Events(
+  stream: AsyncIterable<unknown>,
+  load: V2Load,
+  eventHandler: NonNullable<Hooks['event']>
+): Promise<void> {
+  try {
+    for await (const v2Event of stream) {
+      dispatchV2Event(v2Event, eventHandler);
+    }
+  } catch (error) {
+    reportV2PumpFailure(load, error);
+  }
+}
+
+/** Dispatches one v2 event, detached, when it has a v1 counterpart. */
+function dispatchV2Event(v2Event: unknown, eventHandler: NonNullable<Hooks['event']>): void {
+  const v1Event = v2EventToV1Event(v2Event);
+  if (v1Event !== null) {
+    void eventHandler({ event: v1Event as unknown as V1Event });
+  }
+}
+
+/** Logs a pump failure, unless the cleanup's abort ended the stream. */
+function reportV2PumpFailure(load: V2Load, error: unknown): void {
+  if (!load.controller.signal.aborted) {
+    load.logger.error(`v2 adapter: event subscription failed open: ${errorText(error)}`);
+  }
+}
+
+/**
+ * Wires registration 2: `tool.execute.before`. server() deletes
+ * hooks.event in repair-only mode, so `hooks.event` present ⇔ full
+ * mode ⇔ the guards ride this registration. Repair-only carries the
+ * arg-repair convenience alone, so its wiring failure records only
+ * that — never a notice claiming guards server() already stripped.
+ */
+async function wireV2ToolBefore(ctx: Plugin.Context, load: V2Load, hooks: Hooks): Promise<void> {
+  const beforeHandler = hooks['tool.execute.before'];
+  if (beforeHandler === undefined) {
+    return;
+  }
+  const spec: V2WiringSpec = hooks.event !== undefined ? V2_BEFORE_SPEC : { ...V2_BEFORE_SPEC, guards: [] };
+  await registerSecurity(load, spec, [
+    () => ctx.tool.hook('execute.before', (event) => runV2BeforeHook(event, beforeHandler)),
+  ]);
+}
+
+/**
+ * v1's (input, output) pair collapses into v2's single mutable event:
+ * arg repair writes flow back through event.input, and the guard's
+ * deliberate block throw propagates to v2 unchanged (spike 1.3).
+ * FR-124 fail-closed: there is no catch — a registered check that
+ * throws blocks the call.
+ */
+async function runV2BeforeHook(
+  event: { tool: string; sessionID: string; id: string; input: unknown },
+  beforeHandler: NonNullable<Hooks['tool.execute.before']>
+): Promise<void> {
+  const output = { args: event.input };
+  await beforeHandler({ tool: event.tool, sessionID: event.sessionID, callID: event.id }, output);
+  event.input = output.args;
+}
+
+/** The slice of a v2 `execute.after` event the after-hook adapter reads and writes. */
+type V2ToolAfterEvent = {
+  tool: string;
+  sessionID: string;
+  id: string;
+  input: unknown;
+  status: string;
+  result?: unknown;
+};
+
+/** Wires registration 3: `tool.execute.after`. */
+async function wireV2ToolAfter(
+  ctx: Plugin.Context,
+  load: V2Load,
+  afterHandler: Hooks['tool.execute.after']
+): Promise<void> {
+  if (afterHandler === undefined) {
+    return;
+  }
+  await registerConvenience(load, V2_AFTER_SPEC, () =>
+    ctx.tool.hook('execute.after', (event) => runV2AfterHook(event, afterHandler))
+  );
+}
+
+/**
+ * Flattens v2's nested result for the v1 after-hook, then writes a
+ * changed output string back into event.result.content so grant notes
+ * and subagent task-result rewrites still reach the model.
+ */
+async function runV2AfterHook(
+  event: V2ToolAfterEvent,
+  afterHandler: NonNullable<Hooks['tool.execute.after']>
+): Promise<void> {
+  const result = completedV2Result(event);
+  const record = { title: '', output: v2ToolResultOutput(result), metadata: recordOrEmpty(result).metadata };
+  const before = record.output;
+  await afterHandler({ tool: event.tool, sessionID: event.sessionID, callID: event.id, args: event.input }, record);
+  if (record.output !== before) {
+    rewriteV2Result(event, result, record.output);
+  }
+}
+
+/** The result of a completed call; undefined for a failed one. Pure. */
+const completedV2Result = (event: V2ToolAfterEvent): unknown =>
+  event.status === 'completed' ? event.result : undefined;
+
+/** Writes rewritten output into a completed call's result content. */
+function rewriteV2Result(event: V2ToolAfterEvent, result: unknown, output: string): void {
+  if (event.status === 'completed') {
+    event.result = { ...recordOrEmpty(result), content: output };
+  }
+}
+
+/**
+ * Wires registration 4: the console tools → editor transform. The
+ * callback must be synchronous.
+ */
+async function wireV2ConsoleTools(ctx: Plugin.Context, load: V2Load, toolMap: Hooks['tool']): Promise<void> {
+  if (toolMap === undefined) {
+    return;
+  }
+  await registerConvenience(load, V2_TOOLS_SPEC, () =>
+    ctx.tool.transform((editor) => addV2ConsoleTools(editor, toolMap, ctx.location.directory, load.logger))
+  );
+}
+
+/**
+ * Adds each console tool to the editor; one bad tool registration must
+ * not take the rest down (one-bad-file rule).
+ */
+function addV2ConsoleTools(
+  editor: { add: (definition: ReturnType<typeof v1ToolToV2Definition>) => unknown },
+  toolMap: NonNullable<Hooks['tool']>,
+  directory: string,
+  logger: PluginLogger
+): void {
+  for (const [name, definition] of Object.entries(toolMap)) {
+    try {
+      editor.add(v1ToolToV2Definition(name, definition, directory));
+    } catch (error) {
+      logger.error(`v2 adapter: console tool '${name}' registration failed open: ${errorText(error)}`);
+    }
+  }
+}
+
+/** Runs one unload step best-effort (FR-005): a failure is absorbed. */
+async function settleQuietly(step: () => Promise<unknown> | undefined): Promise<void> {
+  try {
+    await step();
+  } catch {
+    // Unload-time best effort (FR-005).
+  }
+}
+
+/**
+ * The load's cleanup: stops the pump first so no handler dispatch
+ * races disposal, ends the load's degradation registry with the load
+ * (FR-124) — the records describe this load's wiring, so they must not
+ * outlive it: a session initialized after the unload (a reload without
+ * the plugin, or another plugin load sharing the process, as bun
+ * test's single-process runner does across test files) would
+ * otherwise seed notices from a load it never belonged to — then
+ * disposes every retained registration and runs the v1 `dispose` hook.
+ */
+async function disposeV2Load(load: V2Load, hooks: Hooks): Promise<void> {
+  load.controller.abort();
+  v2DegradationRecords.length = 0;
+  for (const registration of load.registrations) {
+    await settleQuietly(() => registration.dispose());
+  }
+  await settleQuietly(() => hooks.dispose?.());
 }
 
 /**
@@ -5302,7 +5798,7 @@ async function registerPromptGoalCapture(
  * attempts every registration path before declaring a guard inactive,
  * then records each inactive guard in an eviction-protected system
  * report record plus a load-time log entry. A registered security
- * check that throws still fails closed: the before-hook below has no
+ * check that throws still fails closed: `runV2BeforeHook` has no
  * catch, so deliberate blocks — and unexpected failures — propagate to
  * the v2 host. A total facade/server failure records the full wiring
  * manifest and still resolves: setup itself must never interrupt the
@@ -5312,251 +5808,32 @@ const setup = async (ctx: Plugin.Context): Promise<Plugin.Cleanup> => {
   // Per-load degradation state (FR-124): reset first, so a reload that
   // registers everything never reseeds a previous load's notices.
   v2DegradationRecords.length = 0;
-  // Bootstrap logger: until the facade exists, log lines go straight to
-  // the console fallback — v2 ctx.app carries no logging API at all, so
-  // a pre-facade failure has no other channel (FR-124 load-time entry).
-  const bootstrapLogger: PluginLogger = {
-    info: (message, extra) => writeV2LogEntry({ service: PLUGIN_ID, level: 'info', message, extra }),
-    warn: (message, extra) => writeV2LogEntry({ service: PLUGIN_ID, level: 'warn', message, extra }),
-    error: (message, extra) => writeV2LogEntry({ service: PLUGIN_ID, level: 'error', message, extra }),
-  };
-  let logger: PluginLogger = bootstrapLogger;
-  const registrations: Array<{ dispose: () => Promise<void> }> = [];
-  const controller = new AbortController();
-
-  /**
-   * Records one degraded wiring (FR-124): an eviction-protected system
-   * report record per inactive guard, an ordinary record for the
-   * disabled convenience features, and a log line for each. Storage is
-   * the durable carrier — seeded into every supervised session's report
-   * set by `sessionState.get` — the log line is the load-time entry,
-   * and the memo repeats the records; no carrier depends on another.
-   */
-  const recordWiringDegradation = (spec: V2WiringSpec, reason: string): void => {
-    const brief = reason.length > 300 ? `${reason.slice(0, 297)}...` : reason;
-    const addedAt = new Date().toISOString();
-    for (const guard of spec.guards) {
-      v2DegradationRecords.push({
-        kind: 'blocker',
-        text: `supervisor: ${guard} is inactive in this session (${spec.name} wiring unavailable: ${brief})`,
-        addedAt,
-        system: true,
-      });
-      logger.error(`v2 adapter: ${spec.name} wiring failed — ${guard} inactive: ${brief}`);
-    }
-    if (spec.convenience.length > 0) {
-      v2DegradationRecords.push({
-        kind: 'deviation',
-        text: `supervisor: ${spec.convenience.join(', ')} disabled in this session (${spec.name} wiring unavailable: ${brief})`,
-        addedAt,
-      });
-      logger.warn(`v2 adapter: ${spec.name} wiring failed — ${spec.convenience.join(', ')} disabled: ${brief}`);
-    }
-  };
-
-  /**
-   * Registers one convenience wiring (FR-124 fail-open): a failure
-   * disables only the features that wiring carries; the others proceed
-   * (FR-005).
-   */
-  const registerConvenience = async (
-    spec: V2WiringSpec,
-    wire: () => Promise<{ dispose: () => Promise<void> }>
-  ): Promise<void> => {
-    try {
-      registrations.push(await wire());
-    } catch (error) {
-      recordWiringDegradation(spec, errorText(error));
-    }
-  };
-
-  /**
-   * Registers the security wiring (FR-124): attempts every registration
-   * path in order and keeps the first that succeeds — a path's failure
-   * is not a guard going dark. Only when every path fails does it
-   * record each inactive guard and the repair deviation. The SDK pins
-   * exactly one blocking path today (`ctx.tool.hook('execute.before')`);
-   * the list is where further paths slot in if the SDK grows them.
-   */
-  const registerSecurity = async (
-    spec: V2WiringSpec,
-    paths: Array<() => Promise<{ dispose: () => Promise<void> }>>
-  ): Promise<void> => {
-    for (const attempt of paths) {
-      try {
-        registrations.push(await attempt());
-        return;
-      } catch (error) {
-        logger.warn(`v2 adapter: ${spec.name} registration path failed: ${errorText(error)}`);
-      }
-    }
-    recordWiringDegradation(spec, 'no registration path succeeded on this host');
-  };
-
-  // Facade + server boundary (FR-124): a host with absent or
-  // mismatched domains must still get a resolving setup. The mode is
-  // unknowable here, so record the full manifest, guards included —
-  // under-recording would tell the engineer a live guard is watching
-  // when nothing registered.
-  let hooks: Hooks;
-  try {
-    const facade = createV2ClientFacade(ctx);
-    // The facade's app.log writes through writeV2LogEntry, so from here
-    // every adapter- and server-level log line lands on the console.
-    logger = createPluginLogger(facade as unknown as PluginInput['client']);
-    // One documented cast: the facade mirrors the v1 client call sites
-    // (see V1ClientFacade); the v1 SDK's static types govern the call
-    // sites inside server(), and the v2 CI leg exercises the bridge.
-    const input = {
-      client: facade,
-      directory: ctx.location.directory,
-      // v2 exposes no per-worktree location (Location.Info carries only
-      // the directory), so the external-access root set collapses to the
-      // one root.
-      worktree: ctx.location.directory,
-    } as unknown as PluginInput;
-    hooks = await server(input, ctx.options);
-  } catch (error) {
-    for (const spec of V2_ALL_WIRING_SPECS) {
-      recordWiringDegradation(spec, errorText(error));
-    }
+  const load: V2Load = { logger: V2_CONSOLE_LOGGER, registrations: [], controller: new AbortController() };
+  const hooks = await startV2Server(ctx, load);
+  if (hooks === null) {
     return async () => {};
   }
 
-  // 1. Bus events → v1 `event` handler. Dispatch stays detached per
-  //    event, preserving v1's fire-and-forget concurrency: a slow audit
-  //    never stalls the pump.
-  const eventHandler = hooks.event;
-  if (eventHandler !== undefined) {
-    try {
-      const stream = ctx.event.subscribe({ signal: controller.signal });
-      const pump = async (): Promise<void> => {
-        try {
-          for await (const v2Event of stream) {
-            const v1Event = v2EventToV1Event(v2Event);
-            if (v1Event !== null) {
-              void eventHandler({ event: v1Event as unknown as V1Event });
-            }
-          }
-        } catch (error) {
-          if (!controller.signal.aborted) {
-            logger.error(`v2 adapter: event subscription failed open: ${errorText(error)}`);
-          }
-        }
-      };
-      void pump();
-    } catch (error) {
-      // Wiring failure (FR-124): the convenience features the bus
-      // carries degrade with a record, not a silent log line.
-      recordWiringDegradation(V2_BUS_SPEC, errorText(error));
-    }
-  }
+  // 1. Bus events → v1 `event` handler.
+  wireV2EventBus(ctx, load, hooks.event);
+  // 2. tool.execute.before — the security wiring.
+  await wireV2ToolBefore(ctx, load, hooks);
+  // 3. tool.execute.after.
+  await wireV2ToolAfter(ctx, load, hooks['tool.execute.after']);
+  // 4. Console tools → editor transform.
+  await wireV2ConsoleTools(ctx, load, hooks.tool);
 
-  // 2. tool.execute.before — v1's (input, output) pair collapses into
-  //    v2's single mutable event: arg repair writes flow back through
-  //    event.input, and the guard's deliberate block throw propagates
-  //    to v2 unchanged (spike 1.3). FR-124 fail-closed: the hook body
-  //    has no catch — a registered check that throws blocks the call.
-  const beforeHandler = hooks['tool.execute.before'];
-  if (beforeHandler !== undefined) {
-    // server() deletes hooks.event in repair-only mode, so `hooks.event`
-    // present ⇔ full mode ⇔ the guards ride this registration.
-    // Repair-only carries the arg-repair convenience alone, so its
-    // wiring failure records only that — never a notice claiming guards
-    // server() already stripped.
-    const guardWired = hooks.event !== undefined;
-    const spec: V2WiringSpec = guardWired ? V2_BEFORE_SPEC : { ...V2_BEFORE_SPEC, guards: [] };
-    await registerSecurity(spec, [
-      () =>
-        ctx.tool.hook('execute.before', async (event) => {
-          const output = { args: event.input };
-          await beforeHandler({ tool: event.tool, sessionID: event.sessionID, callID: event.id }, output);
-          event.input = output.args;
-        }),
-    ]);
-  }
-
-  // 3. tool.execute.after — flatten v2's nested result for the guard,
-  //    then write a changed output string back into event.result.content
-  //    so grant notes and subagent task-result rewrites still reach the
-  //    model.
-  const afterHandler = hooks['tool.execute.after'];
-  if (afterHandler !== undefined) {
-    await registerConvenience(V2_AFTER_SPEC, () =>
-      ctx.tool.hook('execute.after', async (event) => {
-        const result = event.status === 'completed' ? event.result : undefined;
-        const record = {
-          title: '',
-          output: v2ToolResultOutput(result),
-          metadata: isPlainObject(result) ? result.metadata : undefined,
-        };
-        const before = record.output;
-        await afterHandler(
-          { tool: event.tool, sessionID: event.sessionID, callID: event.id, args: event.input },
-          record
-        );
-        if (event.status === 'completed' && record.output !== before) {
-          event.result = {
-            ...(isPlainObject(result) ? result : {}),
-            content: record.output,
-          };
-        }
-      })
-    );
-  }
-
-  // 4. Console tools → editor transform. The callback must be
-  //    synchronous; one bad tool registration must not take the rest
-  //    down (one-bad-file rule).
-  const toolMap = hooks.tool;
-  if (toolMap !== undefined) {
-    await registerConvenience(V2_TOOLS_SPEC, () =>
-      ctx.tool.transform((editor) => {
-        for (const [name, definition] of Object.entries(toolMap)) {
-          try {
-            editor.add(v1ToolToV2Definition(name, definition, ctx.location.directory));
-          } catch (error) {
-            logger.error(`v2 adapter: console tool '${name}' registration failed open: ${errorText(error)}`);
-          }
-        }
-      })
-    );
-  }
-
+  const register: V2Register = (spec, wire) => registerConvenience(load, spec, wire);
+  const chatHandler = hooks['chat.message'];
   // 5. Agent/model standing + memo injection → session context hook
   //    (FR-016, FR-072; task 2.4): registerContextStandingAndMemo.
   const memoHandler = (hooks as Record<string, unknown>)[MESSAGES_TRANSFORM_HOOK];
-  const chatHandler = hooks['chat.message'];
-  const commandHandler = hooks['command.execute.before'];
-  await registerContextStandingAndMemo(ctx, registerConvenience, logger, memoHandler, chatHandler);
-
+  await registerContextStandingAndMemo(ctx, register, load.logger, memoHandler, chatHandler);
   // 6. Goal capture + command-goal parsing → session prompt hook
   //    (FR-013, FR-072; task 2.4): registerPromptGoalCapture.
-  await registerPromptGoalCapture(ctx, registerConvenience, logger, chatHandler, commandHandler);
+  await registerPromptGoalCapture(ctx, register, load.logger, chatHandler, hooks['command.execute.before']);
 
-  return async () => {
-    // Stop the pump first so no handler dispatch races disposal.
-    controller.abort();
-    // End the load's degradation registry with the load (FR-124): the
-    // records describe this load's wiring, so they must not outlive
-    // it. A session initialized after the unload — a reload without
-    // the plugin, or another plugin load sharing the process, as bun
-    // test's single-process runner does across test files — would
-    // otherwise seed notices from a load it never belonged to.
-    v2DegradationRecords.length = 0;
-    for (const registration of registrations) {
-      try {
-        await registration.dispose();
-      } catch {
-        // Unload-time best effort (FR-005).
-      }
-    }
-    try {
-      await hooks.dispose?.();
-    } catch {
-      // Same fail-open stance.
-    }
-  };
+  return () => disposeV2Load(load, hooks);
 };
 
 /**
