@@ -179,7 +179,7 @@ opencode-supervisor/
 - **Module headers**: every file in `src/` starts with a JSDoc block describing the module's purpose.
 - **Types**: export interfaces for config and result shapes (`AuditConfig`, `PeerAuditOutcome`, `ToolVerificationResult`); prefer string-literal union types for enums (`'code_and_math' | 'balanced' | 'strict'`).
 - **Purity**: keep `src/` functions pure and testable; session state and OpenCode hooks live only in `index.ts` (the sanctioned exceptions are the injected-client transport adapters in `src/auditor.ts` and the SDK-client logger in `src/plugin-log.ts`, which take their I/O as injected dependencies).
-- **Configuration**: resolve settings through a precedence chain (session plugin config → environment variables → project config file → plugin options → global config file → derived host model (`auditorModel` only) → `pluginConfig` defaults).
+- **Configuration**: resolve settings through a precedence chain (session plugin config → environment variables → project config file → plugin options → global config file → derived host model (`auditorModel` only; v1 hosts — the v2 plugin context has no config domain, so on v2 the tier never resolves) → `pluginConfig` defaults).
 - **Spec writing**: RFC 2119 language (MUST/SHOULD/MAY), Given/When/Then scenarios, FR-NNN requirement numbering, line length under 72 characters.
 
 ## Testing Conventions
@@ -309,7 +309,7 @@ Section 9 the supported OpenCode versions and v2 differences, and
 | Part | Where | What to know before you change it |
 |------|-------|-----------------------------------|
 | Dual export | `index.ts` | One default export serves both hosts: `{ ...Plugin.define({ id, setup }), server }` — `Plugin.define` comes from the exact-pinned `@opencode/plugin` (FR-125). v1 calls `server()`, v2 calls `setup(ctx)`. A v2 wiring failure degrades per feature and never interrupts the session; a guard that cannot register becomes an eviction-protected console record (FR-124). Per-session data comes from session events, never `ctx.location` (FR-132). |
-| Audit | `src/stripper.ts`, `src/auditor.ts` | Invariants run first, then a peer model in a side session. With no auditor model set, it uses OpenCode's `small_model`, then `model`; with none of those, only the invariants run. |
+| Audit | `src/stripper.ts`, `src/auditor.ts` | Invariants run first, then a peer model in a side session. With no auditor model set, v1 derives one from OpenCode's `small_model`, then `model`; v2's plugin context has no config domain, so there an explicit `auditorModel` is required — with none set, only the invariants run. |
 | Delivery | `index.ts` | Minor findings steer; severe ones abort, then steer. Reserve the `maxRegenerations` slot before any `await`. Subagent sessions aren't steered. |
 | Verified trace | `index.ts`, `src/path-tokens.ts` | It records which paths the reasoning named, and the guard checks calls against it. A blocked call waits up to 10 seconds for an audit in flight. |
 | Tool guard | `src/tool-guard.ts`, `src/guard-profiles.ts` | Scan every argument except authored content, so unknown and MCP tools stay covered. |

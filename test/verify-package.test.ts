@@ -157,6 +157,42 @@ test('verify-package fails when the v2 SDK pin is a dist-tag', () => {
   }
 });
 
+test('verify-package fails when the v2 SDK pin is a partial version (review round 2)', () => {
+  // '2', '2.7', and '2.7.x' each start with a digit and carry no range
+  // metacharacters, but npm treats each as a range — the exact drift
+  // the FR-125 pin exists to block.
+  const partialPins: Array<[string, RegExp]> = [
+    ['2', /must be an exact version, not a range or tag: '2' \(FR-125\)/],
+    ['2.7', /must be an exact version, not a range or tag: '2\.7' \(FR-125\)/],
+    ['2.7.x', /must be an exact version, not a range or tag: '2\.7\.x' \(FR-125\)/],
+  ];
+  for (const [pin, expected] of partialPins) {
+    const manifest = goodManifest();
+    manifest.dependencies['@opencode/plugin'] = pin;
+    const root = fixturePackage(manifest, goodEntry);
+    try {
+      assertFails(root, expected);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('verify-package fails when engines.opencode is not a real range (review round 2)', () => {
+  // An empty, whitespace-only, or non-comparator value must not
+  // satisfy the dual-runtime manifest check.
+  for (const engines of ['', '   ', 'none']) {
+    const manifest = goodManifest();
+    manifest.engines.opencode = engines;
+    const root = fixturePackage(manifest, goodEntry);
+    try {
+      assertFails(root, /engines\.opencode must declare the supported opencode range/);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test('verify-package fails when the v1 SDK peer entry is missing', () => {
   const manifest = goodManifest();
   delete manifest.peerDependencies['@opencode-ai/plugin'];

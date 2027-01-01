@@ -788,6 +788,18 @@ function emptySessionState(): SessionState {
 const v2DegradationRecords: AgentReport[] = [];
 
 /**
+ * Host runtime marker (FR-124, review round 2): `server()` marks v1,
+ * `setup()` marks v2 — one module instance serves one host process.
+ * `setup()` MUST assign it AFTER its delegated `startV2Server` call:
+ * that call runs `server()`, whose first statement resets the marker
+ * to 'v1' (fix-loop iteration 3 caught the clobber; the v2-wording
+ * test drives the real entry order). Shared log wording reads the
+ * marker so v2 stops promising a v1-style host-model retry that can
+ * never succeed there (`config.get` always rejects on v2).
+ */
+let hostRuntime: 'v1' | 'v2' = 'v1';
+
+/**
  * Session-state accessor (design D4). `get` initializes the session's
  * entry on first access (get/init) and returns the live object — array
  * and Set mutations write through. Fresh state is seeded with the
@@ -2123,6 +2135,7 @@ const globalSupervisorConfigPath = (): string => {
  * @returns The registered hooks.
  */
 const server = async (input: PluginInput, options?: PluginOptions): Promise<Hooks> => {
+  hostRuntime = 'v1';
   // FR-052: every plugin log line routes through the server log. The
   // plugin runs inside the OpenCode server process, whose stdout/stderr
   // is the TUI terminal — console calls corrupt the display; the /log
@@ -2564,7 +2577,12 @@ const server = async (input: PluginInput, options?: PluginOptions): Promise<Hook
       }
       logger.info(
         `v${PLUGIN_VERSION} loaded (mode: ${config.mode}, auditor: ${
-          config.auditorModel ?? (derivedLookupFailed ? 'pending host lookup' : 'none — LLM audit disabled')
+          config.auditorModel ??
+          (derivedLookupFailed
+            ? hostRuntime === 'v2'
+              ? 'unavailable on v2 — set auditorModel'
+              : 'pending host lookup'
+            : 'none — LLM audit disabled')
         }, variant: ${config.auditorVariant ?? 'unset'}${
           directives.length > 0
             ? `, directives: ${directives.length} [${describeDirectiveSources(directives, parsedFiles.directives)}]`
@@ -2588,8 +2606,13 @@ const server = async (input: PluginInput, options?: PluginOptions): Promise<Hook
       // (retrying, the frozen 'none' was premature) from an
       // authoritative absence, so the log states which it is.
       if (derivedLookupFailed) {
+        // Review round 2 (MEDIUM): on v2 the failure is permanent — the
+        // plugin context has no config domain — so the wording must not
+        // promise the v1 retry that can never succeed.
         logger.warn(
-          'LLM peer audit disabled: host model lookup failed — will retry on the next event (deterministic invariants remain active)'
+          hostRuntime === 'v2'
+            ? 'LLM peer audit disabled: the OpenCode v2 plugin context has no config domain, so the host model lookup cannot succeed — set auditorModel to enable it (deterministic invariants remain active)'
+            : 'LLM peer audit disabled: host model lookup failed — will retry on the next event (deterministic invariants remain active)'
         );
       } else {
         logger.warn('LLM peer audit disabled: no auditor model configured (deterministic invariants remain active)');
@@ -2932,7 +2955,9 @@ const server = async (input: PluginInput, options?: PluginOptions): Promise<Hook
       // Bounded fetch (FR-095, review round 1): the check reads only the
       // last message, and the server pages newest-first then reverses to
       // chronological order, so limit 1 returns exactly that message —
-      // no O(transcript) transfer on every idle turn.
+      // no O(transcript) transfer on every idle turn. On v2 the facade
+      // still fetches the full context (v2 has no bounded read) but
+      // translates only the window; see the V1ClientFacade notes.
       const response = await input.client.session.messages({ path: { id: sessionID }, query: { limit: 1 } });
       const messages = response.data;
       if (!Array.isArray(messages)) {
@@ -4759,9 +4784,34 @@ const V2_CONTENT_PART_TRANSLATORS: Readonly<
  *        audit prompts by it.
  */
 export function translateV2Messages(messages: unknown, sessionID: string): V1MessageView[] {
-  return Array.isArray(messages)
-    ? messages.filter(isV2ConversationMessage).map((message) => translateV2Message(message, sessionID))
-    : [];
+  return windowV2SessionMessages(messages, undefined, sessionID);
+}
+
+/**
+ * Bounded translation for the v1 `session.messages` surface (review
+ * round 2, FR-095): v2's context interleaves idle markers with the real
+ * messages, and the marker filter is a cheap type check, so this
+ * filters first, windows to the requested limit, then translates only
+ * the window — the v1 call sites' limits bound CPU, not just the
+ * result. limit 0 means none, matching `src/plugin-injected.ts`'s
+ * takeMostRecent guard: `slice(-0)` would return the whole list. The
+ * fetch itself stays O(transcript) — v2 exposes no bounded read — which
+ * the V1ClientFacade notes record. Pure.
+ *
+ * @param messages The array `ctx.session.context` resolved with.
+ * @param limit v1's limit N: the LAST N real messages, chronological
+ *        order; undefined means all, 0 means none.
+ * @param sessionID Stamped onto every view, as `translateV2Messages`.
+ */
+export function windowV2SessionMessages(
+  messages: unknown,
+  limit: number | undefined,
+  sessionID: string,
+): V1MessageView[] {
+  if (!Array.isArray(messages)) return [];
+  const real = messages.filter(isV2ConversationMessage);
+  const window = limit === undefined ? real : limit > 0 ? real.slice(-limit) : [];
+  return window.map((message) => translateV2Message(message, sessionID));
 }
 
 /**
@@ -4904,7 +4954,14 @@ type V1FacadeErrorEnvelope = { error?: unknown };
  *   already fire-and-forget (FR-053), so nothing blocks on it.
  * - `config.get` always rejects (v2 `Plugin.Context` has no config
  *   domain): the existing fail-open fallback runs, so audits are
- *   invariants-only unless an auditorModel is configured explicitly.
+ *   invariants-only unless an auditorModel is configured explicitly —
+ *   the derived host-model tier never resolves, and the identity and
+ *   warning log lines say so in v2 wording (no retry can succeed).
+ * - `session.messages` bounds translation, not the fetch (review round
+ *   2): `ctx.session.context` is the only read API and always returns
+ *   the full transcript, so call-site limits (FR-095) bound CPU —
+ *   markers filter, then only the window translates — while the wire
+ *   cost stays O(transcript) per call until v2 grows a bounded fetch.
  * - `tool.list` drops the provider/model query (v2 lists tools
  *   model-agnostically); the repair cache key becomes inert, never
  *   wrong.
@@ -5057,10 +5114,7 @@ function createV2ClientFacade(ctx: Plugin.Context): V1ClientFacade {
       v1SessionInfoEnvelope(await ctx.session.get({ sessionID: call.path.id })),
     messages: async (call: V1FacadeMessagesCall): Promise<{ data?: V1MessageView[] }> => {
       const raw = await ctx.session.context({ sessionID: call.path.id });
-      const all = translateV2Messages(raw, call.path.id);
-      // v1's limit N meant the LAST N messages, chronological order.
-      const limit = call.query?.limit;
-      return { data: limit === undefined ? all : all.slice(-limit) };
+      return { data: windowV2SessionMessages(raw, call.query?.limit, call.path.id) };
     },
     prompt: async (call: V1FacadePromptCall): Promise<{ data?: V1MessageView }> => {
       const sessionID = call.path.id;
@@ -5810,6 +5864,14 @@ const setup = async (ctx: Plugin.Context): Promise<Plugin.Cleanup> => {
   v2DegradationRecords.length = 0;
   const load: V2Load = { logger: V2_CONSOLE_LOGGER, registrations: [], controller: new AbortController() };
   const hooks = await startV2Server(ctx, load);
+  // Mark the host AFTER the delegated server() call (fix-loop
+  // iteration 3): startV2Server runs server(), whose first statement
+  // resets hostRuntime to 'v1' — assigning before it clobbered the
+  // marker, and the deferred reads (the identity line and the
+  // derived-lookup warning fire on the first hook, after setup
+  // returns) saw 'v1' on both hosts, leaving the v2 wording
+  // unreachable.
+  hostRuntime = 'v2';
   if (hooks === null) {
     return async () => {};
   }
