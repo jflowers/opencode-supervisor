@@ -77,6 +77,8 @@ package serves both runtimes (Section 9).
 
 ### 3.1 Install for yourself
 
+On OpenCode v1:
+
 ```bash
 opencode plugin opencode-agent-supervisor@2.17.0 --global
 ```
@@ -84,6 +86,16 @@ opencode plugin opencode-agent-supervisor@2.17.0 --global
 OpenCode downloads the package and adds it to the `plugin` array of
 your global config (`~/.config/opencode/opencode.jsonc`). Without
 `--global`, it goes into the current project's `.opencode/opencode.json`.
+
+On OpenCode v2:
+
+```bash
+opencode plugin add opencode-agent-supervisor@2.17.0
+```
+
+This always writes to your global config, in its `plugins` array, and
+refuses `--global`.
+
 Start `opencode`; the server log shows the supervisor's identity line
 (Section 7).
 
@@ -110,8 +122,14 @@ Always name a version. OpenCode caches each npm plugin under
 `~/.cache/opencode/packages/<spec>/` and never refreshes a cached
 entry, so a bare name or `@latest` stays on whichever version was
 current at first install. To upgrade, change the version in the
-`plugin` entry (or run `opencode plugin opencode-agent-supervisor@<new> --global --force`)
-and restart OpenCode. Releases are listed in [CHANGELOG.md](CHANGELOG.md).
+`plugin` entry and restart OpenCode. Or run the command for your
+version, then restart:
+
+- v1: `opencode plugin opencode-agent-supervisor@<new> --global --force`
+- v2: `opencode plugin add opencode-agent-supervisor@<new>`, which
+  replaces the old entry
+
+Releases are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ### 3.4 Run from a clone (development)
 
@@ -127,10 +145,11 @@ Then point OpenCode at the checkout:
   `index.ts` to any `opencode.json` (inside this repository,
   `"./index.ts"` works: relative entries resolve against the config
   file's directory).
-- **`opencode plugin` command** — `opencode plugin /absolute/path/to/opencode-supervisor`
+- **`opencode plugin` command (v1 only)** — `opencode plugin /absolute/path/to/opencode-supervisor`
   (`--global` for the global config). Pass an absolute path: a relative
   one is written verbatim, then resolves against `.opencode/`, where it
-  points nowhere and is silently dropped.
+  points nowhere and is silently dropped. v2's `opencode plugin add`
+  takes only npm and Git packages.
 - **Auto-discovery** — OpenCode loads every `*.ts` / `*.js` file
   directly under a `plugin/` or `plugins/` directory in a config
   directory. Use a symlink, not a copy: the entry imports `./src/*`,

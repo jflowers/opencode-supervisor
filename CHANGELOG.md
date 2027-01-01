@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The README gives the install and upgrade commands for OpenCode v2. It
+  showed only v1's `opencode plugin <package> --global`, which v2
+  rejects; v2 uses `opencode plugin add <package>`.
+
 ## [2.17.0] - 2027-01-01
 
 ### Added
