@@ -5,35 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [2.16.3] - 2026-12-31
-
 ### Added
 
-- CI reports code risk with Gaze. The Bun test run now writes lcov
-  coverage, and two report-only jobs score `src/` and `index.ts`
-  with Gaze and the `reading-stone` TypeScript analyzer: CRAP
-  (complexity against line coverage) and GazeCRAP (complexity
-  against what the tests assert). The report lands in the run
-  summary; the AI report runs where the opencode secret is set.
-  Neither report job fails the build on a score (FR-117..FR-119).
-- CI blocks merges that add code risk. On pull requests, Gaze's
-  reusable gate scores the PR and its base commit, each with its own
-  coverage from the same test command, and fails the required `check`
-  when the PR adds a function over CRAP or GazeCRAP 15, or makes a
-  function worse and leaves it over 15. Debt already on `main` does
-  not fail a PR that leaves it no worse. The gate fails when either
-  side's coverage is missing or reads as 0%. A failing base test run
-  still writes its coverage, so a red base scores instead of failing
-  every open PR. The report jobs move to Gaze v2.11.1 with it
-  (#150, #154).
-- The documented Node 22.18 fallback floor is enforced and tested:
-  `package.json` declares `engines.node: ">=22.18"`, and CI runs
-  `npm run test:node` on Node 22.18 in a new `test-node` job wired
-  into the required `check`, so the floor is proven rather than
-  assumed. The floor exists because `node --test` runs the TypeScript
-  sources through type stripping, on by default only from 22.18.
-  AGENTS.md's testing note now says Node 22.18+, matching the runtime
-  line (#143).
 - CI fails the build on Bun-only APIs. The new `npm run
   check:bun-usage` scan rejects any `Bun.` global access or `bun:`
   module import in `index.ts` and `src/`, the sources that ship to
@@ -69,7 +42,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and a registered guard whose check throws fails closed (FR-124).
   Per-session data (goal, agent, command, parentID) comes from
   session events on v2, never from `ctx.location`, which is per
-  plugin instance (FR-132).
+  plugin instance (FR-132). A load's degradation records live
+  exactly as long as the load: seeded into sessions born under
+  it, cleared at unload, so no session inherits notices from a
+  load it never belonged to.
 - The external-access gate is host-agnostic. OpenCode v2 permits
   paths outside the project by default where v1 asks; the supervisor
   gate stays opt-in on both hosts and independent of the host
@@ -88,6 +64,44 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `npm run verify:package` pins the dual-runtime manifest before
+  publish: both export keys must name the one entry file, the
+  shipped `index.ts` must carry the `...Plugin.define` spread beside
+  `server`, the v2 SDK must stay an exact-pinned dependency, and the
+  v1 SDK must stay a peer dependency (FR-124, FR-125).
+
+## [2.16.3] - 2026-12-31
+
+### Added
+
+- CI reports code risk with Gaze. The Bun test run now writes lcov
+  coverage, and two report-only jobs score `src/` and `index.ts`
+  with Gaze and the `reading-stone` TypeScript analyzer: CRAP
+  (complexity against line coverage) and GazeCRAP (complexity
+  against what the tests assert). The report lands in the run
+  summary; the AI report runs where the opencode secret is set.
+  Neither report job fails the build on a score (FR-117..FR-119).
+- CI blocks merges that add code risk. On pull requests, Gaze's
+  reusable gate scores the PR and its base commit, each with its own
+  coverage from the same test command, and fails the required `check`
+  when the PR adds a function over CRAP or GazeCRAP 15, or makes a
+  function worse and leaves it over 15. Debt already on `main` does
+  not fail a PR that leaves it no worse. The gate fails when either
+  side's coverage is missing or reads as 0%. A failing base test run
+  still writes its coverage, so a red base scores instead of failing
+  every open PR. The report jobs move to Gaze v2.11.1 with it
+  (#150, #154).
+- The documented Node 22.18 fallback floor is enforced and tested:
+  `package.json` declares `engines.node: ">=22.18"`, and CI runs
+  `npm run test:node` on Node 22.18 in a new `test-node` job wired
+  into the required `check`, so the floor is proven rather than
+  assumed. The floor exists because `node --test` runs the TypeScript
+  sources through type stripping, on by default only from 22.18.
+  AGENTS.md's testing note now says Node 22.18+, matching the runtime
+  line (#143).
+
+### Changed
+
 - **Review gates need a real review.** A `review` rule now opens only
   when the auditor model itself passed a step naming the path. Before,
   the gate also opened when the auditor failed, when no auditor model
@@ -100,11 +114,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `openspec/changes/lock-and-review-gate-gaps/specs/directive-gates/spec.md`.
 - Constitution v2.0.0 ratified: user-visible changes MUST update the
   README and CHANGELOG in the same PR (#141).
-- `npm run verify:package` pins the dual-runtime manifest before
-  publish: both export keys must name the one entry file, the
-  shipped `index.ts` must carry the `...Plugin.define` spread beside
-  `server`, the v2 SDK must stay an exact-pinned dependency, and the
-  v1 SDK must stay a peer dependency (FR-124, FR-125).
 
 ### Fixed
 
