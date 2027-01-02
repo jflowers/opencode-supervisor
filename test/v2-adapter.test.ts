@@ -57,6 +57,7 @@ import path from 'node:path';
 import type { Hooks, PluginInput, PluginOptions } from '@opencode-ai/plugin';
 import plugin, {
   configPathState,
+  isV2Context,
   logIdentityState,
   sessionState,
   sharedSupervisorState,
@@ -854,6 +855,76 @@ const assertNoV2AdapterLines = (lines: readonly string[]): void => {
     `a v1 host must see no 'v2 adapter' line (FR-133): ${lines.join('\n')}`
   );
 };
+
+// ── isV2Context contract (FR-134; direct return-value assertions) ────
+
+/**
+ * Direct assertions on the `isV2Context` decision table (FR-134). The
+ * setup()-driven tests below pin the no-op end to end, but Gaze scores
+ * contract coverage per function: a predicate whose result is only ever
+ * observed through setup()'s internal branches maps to no asserted
+ * contract, and the new-function GazeCRAP gate failed CI on exactly
+ * that (GazeCRAP 42 over the 15 threshold, at CRAP 6). Asserting the
+ * return value itself, across every branch, is the contract.
+ */
+test('FR-134: isV2Context returns true only for a ctx carrying both v2 identity domains', () => {
+  // The probed 2.7.0 shape: location.directory is a string and app is
+  // present. Only presence gates — app's value is never read.
+  assert.equal(
+    isV2Context({ location: { directory: '/workspace' }, app: { name: 'opencode', version: '2.7.0' } }),
+    true
+  );
+  assert.equal(isV2Context({ location: { directory: '' }, app: 0 }), true);
+});
+
+test('FR-134: isV2Context returns false for the probed v1 terminal ctx and any ctx missing an identity domain', () => {
+  // The reproduction ctx from issue #196: nine reduced domains, neither
+  // identity domain — this exact shape once wired as v2.
+  assert.equal(isV2Context(v1TerminalCtx()), false);
+  const base: Record<string, unknown> = { location: { directory: '/workspace' }, app: {} };
+  assert.equal(isV2Context({ location: { directory: '/workspace' } }), false);
+  assert.equal(isV2Context({ ...base, app: undefined }), false);
+  assert.equal(isV2Context({ ...base, app: null }), false);
+  assert.equal(isV2Context({ app: {} }), false);
+  assert.equal(isV2Context({ ...base, location: null }), false);
+  assert.equal(isV2Context({ ...base, location: { directory: 42 } }), false);
+});
+
+test('FR-134: isV2Context reads null, undefined, and primitives as not-v2 without throwing', () => {
+  assert.equal(isV2Context(undefined), false);
+  assert.equal(isV2Context(null), false);
+  assert.equal(isV2Context('opencode'), false);
+  assert.equal(isV2Context(42), false);
+  assert.equal(isV2Context(true), false);
+});
+
+test('FR-134: a hostile ctx whose identity reads throw reads as not-v2, never escaping setup()', () => {
+  // Verification is exception-safe (FR-134): every identity read sits in
+  // the try, so a throwing getter is a false, not a crash.
+  const throwingLocation = {
+    app: {},
+    get location(): unknown {
+      throw new Error('location getter threw');
+    },
+  };
+  assert.equal(isV2Context(throwingLocation), false);
+  const throwingDirectory = {
+    app: {},
+    location: {
+      get directory(): unknown {
+        throw new Error('directory getter threw');
+      },
+    },
+  };
+  assert.equal(isV2Context(throwingDirectory), false);
+  const throwingApp = {
+    location: { directory: '/workspace' },
+    get app(): unknown {
+      throw new Error('app getter threw');
+    },
+  };
+  assert.equal(isV2Context(throwingApp), false);
+});
 
 test('FR-133/FR-134: a v1 terminal host ctx leaves setup() quiet, with no v2 adapter lines and no degradation records', async () => {
   await withCleanSupervisorEnv(async () => {
