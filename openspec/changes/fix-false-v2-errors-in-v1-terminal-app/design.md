@@ -34,14 +34,36 @@ pins, broad v1/v2 refactor, fleet rollout.
 Decision: `setup()` must verify it runs on a real
 OpenCode v2 host before touching state or logging.
 `undefined`/incompatible `ctx` causes immediate no-op
-returning `() => {}`. Verification checks structural
-invariants of the v2 `Plugin.Context` contract, not
-mere truthiness: required top-level domains exist and
-have expected callables (e.g. `ctx.event.subscribe` is
-function, `ctx.tool.hook`/`transform` are functions,
-`ctx.session.hook` is function, `ctx.client` present).
+returning `() => {}`. Verification checks the v2
+`Plugin.Context` structural invariants the facade
+needs before any wiring can run, not mere truthiness:
+`ctx` is a non-null object, `ctx.location` is a
+non-null object whose `directory` is a string, and
+`ctx.app` is present.
+The 1.19.0 terminal ctx is distinguished by its
+missing `location` — the first thing the facade
+reads — and its missing `app`. Probed on the real
+hosts: the 2.7.0 setup ctx carries `location` and
+`app` and no `client` (the facade exists because
+v2 exposes no v1-style client), so `client` cannot
+gate; the 1.19.0 terminal ctx carries neither. The
+registration domains
+(`ctx.event.subscribe`, `ctx.tool.hook`,
+`ctx.tool.transform`, `ctx.session.hook`) do not gate
+verification: on a verified host a missing or
+throwing registration domain is a per-wire failure
+handled by the FR-124 boundaries (Decision 4), so
+FR-136 reporting is preserved. The verification is
+exception-safe: the structural reads run inside a
+try/catch, and any error thrown while reading `ctx`
+(a throwing getter, a null or primitive `ctx`) is
+treated as not-v2, so no exception escapes `setup()`
+on the unverified path.
 Alternative rejected: checking only `ctx != null` —
-insufficient, terminal host may pass object-like `ctx`.
+insufficient, terminal host may pass object-like
+`ctx`. Also rejected: gating on the registration
+domains — a real v2 host with a broken domain must
+still wire the rest and report (FR-136).
 
 Why: satisfies FR-134 and eliminates FR-133. Fail
 early avoids side effects listed in spec (logs,
@@ -85,15 +107,23 @@ pre-wiring gate.
 
 ### 5. CI: v1 terminal smoke
 
-Decision: add a job step that launches
-`opencode 1.19.0` terminal host with this plugin,
-captures logs, and fails on `v2 adapter` presence.
-Reuse existing v2 leg binaries where possible; add
-pinned v1 binary fetch with SHA verification analogous
-to v2 leg.
+Decision: add a CI job that installs a pinned
+`opencode 1.19.0` binary from official release
+channels (URL built from the pinned version, SHA256
+digest verified before use, off-channel fetch fails),
+launches the terminal app with this plugin, captures
+its output, and fails on `v2 adapter` presence. The
+same job exercises the guards on the real binary —
+a tool-guard block, an external-access gate block, a
+protected-state check block in full mode, and
+argument repair in `repair-only` mode — mirroring
+the v2 leg's `opencode run` scenarios. The job is
+wired into the required `check` aggregation so a
+pull request cannot merge while it fails.
 
 Alternative: unit mock only — rejected; must prove
-real v1 terminal host no longer emits.
+the real v1 terminal host no longer emits and the
+guards still block.
 
 ## Risks / Trade-offs
 

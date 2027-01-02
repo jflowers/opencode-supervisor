@@ -88,6 +88,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `server`, the v2 SDK must stay an exact-pinned dependency, and the
   v1 SDK must stay a peer dependency (FR-124, FR-125).
 
+### Fixed
+
+- The OpenCode v1 terminal app no longer prints false v2 wiring errors.
+  OpenCode 1.19.0 loads one module through two plugin systems, and the
+  terminal app calls the plugin's v2 `setup(ctx)` too — its `ctx`
+  carries none of the v2 identity domains, so startup printed nine
+  false `v2 adapter: … wiring failed` errors over a working v1 load
+  (#196). `setup()` now verifies the host first (`isV2Context`: `ctx`
+  a non-null object, `location.directory` a string, `app` present,
+  exception-safe) and no-ops on a non-v2 host — nothing wired, no
+  `v2 adapter:` logs, no degradation records, no `hostRuntime` change
+  (FR-133..FR-135). A verified v2 host with a missing or throwing
+  `ctx` domain still reports and degrades per feature with
+  eviction-protected records (FR-136), and v1 blocking and repair
+  behavior are unchanged (FR-137). The new `test-v1` CI leg, wired
+  into the required `check`, proves it on the real binary:
+  `scripts/v1-smoke.mjs` boots a pinned, digest-verified OpenCode
+  1.19.0 headlessly, asserts supervisor tool registration, fails on
+  any `v2 adapter` line, and drives the tool-guard, external-access,
+  protected-state, and repair-only scenarios (FR-138).
+  Spec deltas:
+  `openspec/changes/fix-false-v2-errors-in-v1-terminal-app/specs/opencode-compat/spec.md`.
+
 ## [2.16.3] - 2026-12-31
 
 ### Added
