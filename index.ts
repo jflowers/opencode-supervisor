@@ -5871,19 +5871,24 @@ async function disposeV2Load(load: V2Load, hooks: Hooks): Promise<void> {
  * @returns True only when the v2 identity domains are well-formed.
  */
 export function isV2Context(ctx: unknown): boolean {
+  // Single exit on purpose (FR-134): Gaze's contract-coverage join
+  // resolves type-based assertion mappings to a function's FIRST
+  // effect of each type, so a multi-return predicate can never
+  // assert more than its first return. One return statement makes
+  // the decision table below the function's whole contract.
+  let verified = false;
   try {
-    if (!isObjectLike(ctx)) {
-      return false;
+    if (isObjectLike(ctx)) {
+      const location = ctx.location;
+      if (isObjectLike(location) && typeof location.directory === 'string') {
+        const app = ctx.app;
+        verified = app !== undefined && app !== null;
+      }
     }
-    const location = ctx.location;
-    if (!isObjectLike(location) || typeof location.directory !== 'string') {
-      return false;
-    }
-    const app = ctx.app;
-    return app !== undefined && app !== null;
   } catch {
-    return false;
+    verified = false;
   }
+  return verified;
 }
 
 /**
