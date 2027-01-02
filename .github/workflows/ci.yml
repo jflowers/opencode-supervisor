@@ -21,12 +21,20 @@ permissions:
 # and the SHA256 of the official-channel tarball (npm
 # @opencode/cli-linux-x64) it downloads. The job constructs the download
 # URL from the version pin, so a bump is these two lines together.
+#
+# The OpenCode v1 binary pins (FR-138) for the test-v1 job: the version
+# and the SHA256 of the official-channel tarball (GitHub releases, the
+# channel the official v1 install script itself downloads) it fetches.
+# The job constructs the download URL from the version pin, so a bump is
+# these two lines together.
 env:
   GAZE_VERSION: v2.11.1
   READING_STONE_VERSION: 0.3.0
   COVERAGE_COMMAND: bun test --coverage --coverage-reporter=lcov
   V2_BINARY_VERSION: 2.7.0
   V2_BINARY_SHA256: f639c89ca8bf2f48f38f24aef00120238594540cacf89f32272e16dcc2e996e1
+  V1_BINARY_VERSION: 1.19.0
+  V1_BINARY_SHA256: 7bb9e61ad6feacf2e89c10a6a2c1840e3de4220bb50ba1fc7110f31806076aec
 
 jobs:
   test:
@@ -172,6 +180,95 @@ jobs:
       - name: Run the v2 smoke scenarios
         run: node scripts/v2-smoke.mjs --opencode "$HOME/.opencode/bin/opencode"
 
+  # The v1 leg (FR-138). Installs a pinned OpenCode v1 binary from the
+  # official release channel (GitHub releases, the channel the official
+  # v1 install script itself downloads), builds the URL from the pinned
+  # version, and verifies the tarball against the pinned SHA256 before
+  # the binary runs. A malformed pin, a URL not constructed from the
+  # pin, or a digest mismatch fails the leg before the binary is used.
+  test-v1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Like the gaze pin check: fail closed when a pin drifts. The v1
+      # pins are single-copy (this job reads the workflow env; it is not
+      # a reusable workflow), so each pin must appear exactly once and
+      # in a bare shape: a second copy would shadow the pin, and a
+      # decorated value (a v prefix, a range) would corrupt the URL
+      # below. The URL line itself must construct the address from the
+      # version pin rather than a literal, so a bump cannot leave a
+      # stale URL behind.
+      - name: Check the v1 pins agree
+        run: |
+          set -euo pipefail
+          f=.github/workflows/ci.yml
+          agree() {
+            local all good
+            all="$(grep -cE "^ +$2" "$f" || true)"
+            good="$(grep -cE "^ +$2$3\$" "$f" || true)"
+            [ "$all" -eq 1 ] && [ "$good" -eq 1 ] || { echo "::error::$1: $good of $all copies match, want 1 of 1"; exit 1; }
+          }
+          agree "v1 binary version pin is not a bare version" "V1_BINARY_VERSION: " "[0-9]+\.[0-9]+\.[0-9]+"
+          agree "v1 binary digest pin is not a SHA256" "V1_BINARY_SHA256: " "[0-9a-f]{64}"
+          agree "v1 download URL is not constructed from the version pin" 'url="https://github\.com/anomalyco/opencode/releases/download/v' '\$\{V1_BINARY_VERSION\}/opencode-linux-x64\.tar\.gz"'
+      # FR-138: the URL is constructed from the pinned version's
+      # official channel, so a binary from any other URL fails the leg
+      # before it is used: a URL line that is not this construction
+      # fails the pin check above, and bytes that are not the pinned
+      # tarball fail the digest check below.
+      - name: Download the pinned v1 binary
+        run: |
+          set -euo pipefail
+          url="https://github.com/anomalyco/opencode/releases/download/v${V1_BINARY_VERSION}/opencode-linux-x64.tar.gz"
+          echo "Downloading $url"
+          curl -fsSL "$url" -o "$RUNNER_TEMP/opencode-v1.tar.gz"
+      - name: Verify the v1 binary digest
+        run: |
+          set -euo pipefail
+          # Fail the leg before the binary is used when the download
+          # does not match the pinned digest (FR-138).
+          echo "${V1_BINARY_SHA256}  $RUNNER_TEMP/opencode-v1.tar.gz" | sha256sum -c -
+      - name: Install the v1 binary
+        run: |
+          set -euo pipefail
+          # The v1 tarball carries a bare `opencode` at its root (the
+          # v2 npm tarball nests it under package/bin), so give the
+          # extraction its own directory. $HOME/.opencode/bin matches
+          # the official install script's INSTALL_DIR; the PATH export
+          # serves the steps that follow.
+          mkdir -p "$RUNNER_TEMP/opencode-v1"
+          tar -xzf "$RUNNER_TEMP/opencode-v1.tar.gz" -C "$RUNNER_TEMP/opencode-v1"
+          mkdir -p "$HOME/.opencode/bin"
+          install -m 755 "$RUNNER_TEMP/opencode-v1/opencode" "$HOME/.opencode/bin/opencode"
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+      # The digest pins the bytes; this closes the loop between the
+      # version pin and the digest pin. The full-string compare mirrors
+      # the official v1 install script's own version check (the v1
+      # binary prints the version bare, without the v prefix the v2
+      # binary adds).
+      - name: Check the binary reports the pinned version
+        run: |
+          set -euo pipefail
+          reported="$("$HOME/.opencode/bin/opencode" --version)"
+          echo "$reported"
+          [ "$reported" = "${V1_BINARY_VERSION}" ] || { echo "::error::opencode --version reports '$reported', want ${V1_BINARY_VERSION}"; exit 1; }
+      # FR-133/FR-138: the smoke harness boots the pinned v1 TERMINAL
+      # app — the process the 2.17.0 bug printed its nine `v2 adapter`
+      # lines over — with the built package exactly the way a user
+      # installs it (npm pack tarball into a fixture project, loaded
+      # through the opencode.json `plugin` entry), and fails when the
+      # load prints a `v2 adapter` line or never registers the
+      # supervisor's tools. Node 24 matches the setup the other JS legs
+      # use; the harness needs `node` and `npm` only.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24.x"
+      - name: Run the v1 smoke scenarios
+        run: node scripts/v1-smoke.mjs --opencode "$HOME/.opencode/bin/opencode"
+
   # Coverage at the PR's base commit, for the gaze gate to score the base
   # with. Runs beside the test job, on pull requests only.
   base-coverage:
@@ -229,19 +326,21 @@ jobs:
   # The required check. The ruleset requires a check named `check`, and
   # the gate is a reusable workflow, its own job, so this job joins
   # them. It always runs: GitHub counts a skipped required check as
-  # passing. It fails unless the tests passed, the v2 leg passed, and
-  # the gate passed on a pull request (a skipped or cancelled gate
-  # fails), or the gate was skipped on a push.
+  # passing. It fails unless the tests passed, the v2 leg and the v1
+  # terminal leg passed, and the gate passed on a pull request (a
+  # skipped or cancelled gate fails), or the gate was skipped on a
+  # push.
   check:
-    needs: [test, test-node, test-v2, gaze-gate]
+    needs: [test, test-node, test-v2, test-v1, gaze-gate]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Require the tests, the v2 leg, and the gaze gate
+      - name: Require the tests, the v2 leg, the v1 leg, and the gaze gate
         env:
           TEST: ${{ needs.test.result }}
           NODE: ${{ needs.test-node.result }}
           V2: ${{ needs.test-v2.result }}
+          V1: ${{ needs.test-v1.result }}
           GATE: ${{ needs.gaze-gate.result }}
           EVENT: ${{ github.event_name }}
         run: |
@@ -249,10 +348,11 @@ jobs:
           [ "$TEST" = success ] || { echo "::error::test: $TEST, want success"; exit 1; }
           [ "$NODE" = success ] || { echo "::error::test-node: $NODE, want success"; exit 1; }
           [ "$V2" = success ] || { echo "::error::test-v2: $V2, want success"; exit 1; }
+          [ "$V1" = success ] || { echo "::error::test-v1: $V1, want success"; exit 1; }
           want_gate=skipped
           [ "$EVENT" != pull_request ] || want_gate=success
           [ "$GATE" = "$want_gate" ] || { echo "::error::gaze-gate: $GATE, want $want_gate"; exit 1; }
-          echo "test: $TEST, test-node: $NODE, test-v2: $V2, gaze-gate: $GATE"
+          echo "test: $TEST, test-node: $NODE, test-v2: $V2, test-v1: $V1, gaze-gate: $GATE"
 
   # Gaze report (FR-118). Report-only: no thresholds and no secrets, so it
   # also runs on fork PRs. ./src/... ./index.ts keeps test/, scripts/ and

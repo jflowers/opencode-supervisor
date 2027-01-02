@@ -1,6 +1,6 @@
-// Task 5.3 contract tests for the required `check` job (FR-127): the
-// v1 legs stay required beside the new v2 leg, and `check` still passes
-// when the v2 leg passes.
+// Contract tests for the required `check` job (FR-127, FR-138): the
+// test legs stay required beside both binary legs, the v1 terminal leg
+// gates the merge too, and `check` passes only when every leg passes.
 //
 // The repo's ruleset requires a single status check named `check`, and
 // ship's release preflight requires that same `check` conclusion on
@@ -108,7 +108,7 @@ interface CheckRun {
  * script sets `set -euo pipefail` itself, so a missing or renamed
  * variable fails the run instead of silently passing.
  * @param script The extracted `run:` block text.
- * @param scenario Values for TEST, NODE, V2, GATE and EVENT.
+ * @param scenario Values for TEST, NODE, V2, V1, GATE and EVENT.
  * @returns The exit status and captured output.
  */
 function runCheck(script: string, scenario: Record<string, string>): CheckRun {
@@ -128,24 +128,27 @@ const greenLegs: Record<string, string> = {
   TEST: 'success',
   NODE: 'success',
   V2: 'success',
+  V1: 'success',
   GATE: 'success',
   EVENT: 'pull_request',
 };
 
-test('ci keeps every v1 leg job defined beside the v2 leg', () => {
-  // Task 5.3: adding the v2 leg must not displace any existing job.
-  // jobBody asserts on absence, naming the missing job.
-  for (const jobKey of ['test', 'test-node', 'gaze-gate', 'gaze', 'test-v2']) {
+test('ci keeps every leg job defined', () => {
+  // Adding a leg must not displace any existing job. jobBody asserts
+  // on absence, naming the missing job. FR-138: test-v1 joins the
+  // defined set; the aggregation test below pins its wiring into the
+  // check job's needs.
+  for (const jobKey of ['test', 'test-node', 'gaze-gate', 'gaze', 'test-v2', 'test-v1']) {
     jobBody(jobKey);
   }
 });
 
-test('ci check job aggregates the v1 legs, the v2 leg, and the gaze gate', () => {
+test('ci check job aggregates the test legs, both binary legs, and the gaze gate', () => {
   const body = jobBody('check');
   const needs = needsOf(body);
   // Ship's release preflight requires the `check` conclusion on HEAD,
   // so a leg missing here stops gating releases too, not just PRs.
-  for (const required of ['gaze-gate', 'test', 'test-node', 'test-v2']) {
+  for (const required of ['gaze-gate', 'test', 'test-node', 'test-v2', 'test-v1']) {
     assert.ok(needs.includes(required), `check needs must list '${required}'`);
   }
   // GitHub counts a skipped required check as passing, so check must
@@ -161,6 +164,7 @@ test('ci check job aggregates the v1 legs, the v2 leg, and the gaze gate', () =>
     ['TEST', '${{ needs.test.result }}'],
     ['NODE', '${{ needs.test-node.result }}'],
     ['V2', '${{ needs.test-v2.result }}'],
+    ['V1', '${{ needs.test-v1.result }}'],
     ['GATE', '${{ needs.gaze-gate.result }}'],
     ['EVENT', '${{ github.event_name }}'],
   ];
@@ -189,14 +193,14 @@ test('ci keeps the gaze report job report-only and always running', () => {
   );
 });
 
-test('ci check passes on a pull request when every leg including the v2 leg succeeds', () => {
+test('ci check passes on a pull request when every leg including both binary legs succeeds', () => {
   const result = runCheck(runScriptOf(jobBody('check')), greenLegs);
   assert.equal(
     result.status,
     0,
     `stdout: ${result.stdout}\nstderr: ${result.stderr}`,
   );
-  assert.match(result.stdout, /test: success, test-node: success, test-v2: success, gaze-gate: success/);
+  assert.match(result.stdout, /test: success, test-node: success, test-v2: success, test-v1: success, gaze-gate: success/);
 });
 
 test('ci check fails on a pull request when the v2 leg fails', () => {
@@ -214,7 +218,25 @@ test('ci check fails closed when the v2 leg is skipped or cancelled', () => {
   }
 });
 
-test('ci check still requires the v1 test leg', () => {
+test('ci check fails on a pull request when the v1 terminal leg fails', () => {
+  // FR-138's check-wiring scenario: a pull request where the v1
+  // terminal leg fails must not pass the required check, so it cannot
+  // merge while the v1 gate is red.
+  const result = runCheck(runScriptOf(jobBody('check')), { ...greenLegs, V1: 'failure' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout, /::error::test-v1: failure, want success/);
+});
+
+test('ci check fails closed when the v1 leg is skipped or cancelled', () => {
+  const script = runScriptOf(jobBody('check'));
+  for (const outcome of ['skipped', 'cancelled']) {
+    const result = runCheck(script, { ...greenLegs, V1: outcome });
+    assert.notEqual(result.status, 0, `V1=${outcome} must fail check`);
+    assert.match(result.stdout, new RegExp(`::error::test-v1: ${outcome}, want success`));
+  }
+});
+
+test('ci check still requires the test leg', () => {
   const result = runCheck(runScriptOf(jobBody('check')), { ...greenLegs, TEST: 'failure' });
   assert.notEqual(result.status, 0);
   assert.match(result.stdout, /::error::test: failure, want success/);
@@ -264,4 +286,15 @@ test('ci check fails on a push when the v2 leg fails', () => {
   });
   assert.notEqual(result.status, 0);
   assert.match(result.stdout, /::error::test-v2: failure, want success/);
+});
+
+test('ci check fails on a push when the v1 leg fails', () => {
+  const result = runCheck(runScriptOf(jobBody('check')), {
+    ...greenLegs,
+    GATE: 'skipped',
+    EVENT: 'push',
+    V1: 'failure',
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout, /::error::test-v1: failure, want success/);
 });

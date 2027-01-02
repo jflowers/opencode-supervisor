@@ -42,6 +42,10 @@ npm run verify:package
 # needs a v2 opencode on PATH, or pass --opencode <binary>)
 node scripts/v2-smoke.mjs
 
+# Smoke-test the built package on an OpenCode v1 host (CI pins 1.19.0;
+# needs a v1 opencode on PATH, or pass --opencode <binary>)
+node scripts/v1-smoke.mjs
+
 # Register the plugin with OpenCode (local development)
 # Either add "./index.ts" to the "plugin" array in opencode.json, or:
 opencode plugin "$(pwd)"
@@ -52,8 +56,9 @@ opencode plugin "$(pwd)"
   `exports["./server"]` both resolve to `./index.ts`).
 - One package serves both OpenCode hosts (FR-124): the default export is
   `{ ...Plugin.define({ id, setup }), server }` — v1 (>=1.18.29) calls
-  `server()`, v2 (>=2.7.0 <3.0.0) calls `setup(ctx)` — and
-  `engines.opencode` declares both ranges. The v2 SDK `@opencode/plugin`
+  `server()`, v2 (>=2.7.0 <3.0.0) calls `setup(ctx)` (a v1 terminal
+  app calls `setup()` too; host detection makes it a no-op, FR-134) —
+  and `engines.opencode` declares both ranges. The v2 SDK `@opencode/plugin`
   is the package's one runtime dependency, exact-pinned per FR-125 and a
   deliberate exception to the no-runtime-dependencies principle: a range
   could resolve a `Plugin.define` shape the build was never tested
@@ -93,7 +98,15 @@ opencode plugin "$(pwd)"
   tool-guard block, argument repair, text tool-call recovery, the
   memo and agent console, the external-access gate, and `repair-only`
   mode, failing when a behavior diverges from its v1 outcome
-  (FR-128). The Bun run writes
+  (FR-128). The `test-v1` leg (FR-138) installs a pinned OpenCode v1
+  binary the same way — from the GitHub-releases channel the official
+  v1 install script itself downloads — and `scripts/v1-smoke.mjs`
+  boots the terminal app with the tarball-installed package, failing
+  when any captured line contains `v2 adapter` or the supervisor's
+  tools never register (FR-133), and drives `opencode run` scenarios
+  proving the tool guard, the external-access gate, and the
+  protected-state check still block and `repair-only` mode still
+  repairs (FR-137). The Bun run writes
   `coverage/lcov.info`, and two report-only
   jobs score it with Gaze over `./src/... ./index.ts`: `gaze report`
   (pinned Gaze and `reading-stone`, no secret) and Gaze's reusable AI
@@ -107,14 +120,15 @@ opencode plugin "$(pwd)"
   `baseline.new_function_gaze_crap_threshold` in `.gaze.yaml` (15).
   It fails when either side's coverage is missing or reads as 0%.
   `check`, the required check, always runs and fails unless `test`,
-  `test-node` and `test-v2` passed and the gate passed on a PR (the
-  gate is skipped on pushes).
+  `test-node`, `test-v2` and `test-v1` passed and the gate passed on
+  a PR (the gate is skipped on pushes).
   Gaze and reading-stone are pinned in the workflow `env` and repeated
   in the gate and AI report jobs; the `gaze report` job fails when a
-  bump missed a copy, so bump them together. The v2 binary version and
-  digest are pinned in the same `env`, and a pin check inside the leg
-  fails when they drift (a second copy, a `v` prefix, a URL not built
-  from the version pin) — bump them together too.
+  bump missed a copy, so bump them together. Both binary legs pin
+  their version and digest in the same `env`, and a pin check inside
+  each leg fails when they drift (a second copy, a `v` prefix, a URL
+  not built from the version pin) — bump each binary's version and
+  digest together too.
 - No lint step is configured; match existing code style.
 
 ## Project Structure
@@ -156,12 +170,13 @@ opencode-supervisor/
 │   ├── external-access.test.ts # External-access detection, grants, requests, question minting, memo, config/lock, and hook-layer gate tests (node:test, Bun and Node)
 │   ├── text-tool-call.test.ts # Text tool-call shapes, code masking, last-turn assessment, config, and hook-layer idle-steer tests (node:test, Bun and Node)
 │   ├── plugin-injected.test.ts # Injected-args reader, rendering, and auditor-prompt section tests (node:test, Bun and Node)
-│   ├── v2-adapter.test.ts # v2 adapter: mock-ctx setup, error boundaries, degradation records, session data from events not ctx.location (FR-124, FR-132; node:test, Bun and Node)
+│   ├── v2-adapter.test.ts # v2 adapter: mock-ctx setup, error boundaries, degradation records, session data from events not ctx.location, and the v1 terminal setup() no-op (FR-124, FR-132, FR-133–FR-137; node:test, Bun and Node)
 │   ├── check-bun-usage.test.ts # FR-131 build-time scan: clean tree passes, Bun usage fails naming file and line, missing sources fail closed (node:test, Bun and Node)
-│   ├── ci-check.test.ts # FR-127 check-job contract: v1 legs stay required, check passes when the v2 leg passes (node:test, Bun and Node)
+│   ├── ci-check.test.ts # FR-127/FR-138 check-job contract: the test legs stay required beside both binary legs, check passes only when every leg passes (node:test, Bun and Node)
 │   └── verify-package.test.ts # FR-124/FR-125 package gates: one entry for both export keys, the dual-export spread, the exact-pinned v2 SDK, the v1 peer (node:test, Bun and Node)
 ├── scripts/
 │   ├── check-bun-usage.mjs # FR-131 build-time scan: fails on Bun. globals and bun: imports in index.ts and src/
+│   ├── v1-smoke.mjs # FR-133/FR-137/FR-138 v1 CI leg: npm-packs the plugin, boots the pinned OpenCode v1 terminal app, fails on any v2 adapter line, asserts tool registration, and drives the guard, external-gate, protected-state, and repair-only scenarios
 │   ├── v2-smoke.mjs # FR-127/FR-128 v2 CI leg: npm-packs the plugin, loads it in a pinned OpenCode v2 binary, asserts each supervisor behavior matches v1
 │   └── verify-package.mjs # Checks the npm tarball: every module ships, repo tooling doesn't; pins the dual export and both SDK entries (FR-124, FR-125)
 ├── skills/
@@ -308,7 +323,7 @@ Section 9 the supported OpenCode versions and v2 differences, and
 
 | Part | Where | What to know before you change it |
 |------|-------|-----------------------------------|
-| Dual export | `index.ts` | One default export serves both hosts: `{ ...Plugin.define({ id, setup }), server }` — `Plugin.define` comes from the exact-pinned `@opencode/plugin` (FR-125). v1 calls `server()`, v2 calls `setup(ctx)`. A v2 wiring failure degrades per feature and never interrupts the session; a guard that cannot register becomes an eviction-protected console record (FR-124). Per-session data comes from session events, never `ctx.location` (FR-132). |
+| Dual export | `index.ts` | One default export serves both hosts: `{ ...Plugin.define({ id, setup }), server }` — `Plugin.define` comes from the exact-pinned `@opencode/plugin` (FR-125). v1 calls `server()`, v2 calls `setup(ctx)`; the v1 terminal app calls `setup()` too, so `setup()` verifies the host first (`isV2Context`) and no-ops on v1 — nothing wired, no `v2 adapter:` logs, no degradation records (FR-133, FR-134). The registration domains stay outside the gate, so a verified v2 host with a missing or throwing domain still degrades per feature and never interrupts the session; a guard that cannot register becomes an eviction-protected console record (FR-124, FR-136). Per-session data comes from session events, never `ctx.location` (FR-132). |
 | Audit | `src/stripper.ts`, `src/auditor.ts` | Invariants run first, then a peer model in a side session. With no auditor model set, v1 derives one from OpenCode's `small_model`, then `model`; v2's plugin context has no config domain, so there an explicit `auditorModel` is required — with none set, only the invariants run. |
 | Delivery | `index.ts` | Minor findings steer; severe ones abort, then steer. Reserve the `maxRegenerations` slot before any `await`. Subagent sessions aren't steered. |
 | Verified trace | `index.ts`, `src/path-tokens.ts` | It records which paths the reasoning named, and the guard checks calls against it. A blocked call waits up to 10 seconds for an audit in flight. |

@@ -419,7 +419,8 @@ The plugin entry (`index.ts`) default-exports one dual-runtime
 module — `{ ...Plugin.define({ id, setup }), server }`, id
 `opencode-supervisor` — so a v1 host calls `server(input, options)`
 and receives this hook map, while a v2 host calls `setup(ctx)` and
-receives the same behaviors wired through `ctx` (Section 9).
+receives the same behaviors wired through `ctx`. A v1 terminal app
+calls `setup()` too; host detection makes it a no-op (Section 9).
 Options carry engineer directives through tuple registration
 (Section 6):
 
@@ -1187,13 +1188,29 @@ cp skills/reasoning-auditor/skill.md ~/.config/opencode/skills/reasoning-auditor
   (`engines.opencode`). 1.18.29 is the first v1 release that supports
   the object-entry `server()` shape this package exports; the v2 floor
   matches the exact-pinned v2 SDK (`@opencode/plugin` **2.7.0**,
-  FR-125). The v1 legs test against OpenCode **1.19.0** and
-  `@opencode-ai/plugin` **^1.19.4**; the `test-v2` CI leg loads the
-  same built package in a pinned OpenCode **2.7.0** binary and
-  exercises its behavior (FR-127). The v1 memo uses the
-  `experimental.chat.messages.transform` hook and degrades gracefully
-  (memo-less operation) when the hook is absent; the v2 memo rides
-  `ctx.session.hook("context")`.
+  FR-125). The tests run against the v1 SDK `@opencode-ai/plugin`
+  **^1.19.4**; two binary CI legs load the same built package the way
+  a user installs it: `test-v2` in a pinned OpenCode **2.7.0** binary,
+  exercising each behavior against its v1 outcome (FR-127, FR-128),
+  and `test-v1` in a pinned OpenCode **1.19.0** terminal app,
+  asserting the quiet `setup()` no-op and that the v1 guards still
+  block and `repair-only` still repairs (FR-133, FR-137, FR-138). The
+  v1 memo uses the `experimental.chat.messages.transform` hook and
+  degrades gracefully (memo-less operation) when the hook is absent;
+  the v2 memo rides `ctx.session.hook("context")`.
+- **On OpenCode v1**, `setup()` is an expected no-op. OpenCode 1.19.0
+  loads one module through two plugin systems: the server process
+  calls `server(input, options)`, and the terminal app also calls
+  `setup(ctx)` — with a v1 `ctx` that carries none of the v2 identity
+  domains. `setup()` verifies the host before touching any state: it
+  treats a `ctx` as v2 only when `location.directory` is a string and
+  `app` is present, so on v1 nothing is wired, no `v2 adapter:` line
+  is logged, no degradation record appears, and the v1 registration
+  from `server()` is untouched (FR-133, FR-134, FR-135). Neither host
+  is weakened: the v1 guards still block in full mode and
+  `repair-only` still repairs (FR-137), and on a real v2 host a
+  missing or throwing `ctx` domain still degrades per feature and
+  reports (FR-124, FR-136).
 - **On OpenCode v2**, `setup(ctx)` wires the same behaviors through
   the v2 `ctx` API: `event` maps to `ctx.event.subscribe`,
   `tool.execute.before`/`after` to `ctx.tool.hook`, the console

@@ -936,6 +936,9 @@ async function startV2AccessPlugin(
   const waiters: Array<() => void> = [];
   const ctx = {
     location: { directory },
+    // FR-134 identity domain: the probed 2.7.0 setup ctx carries `app`
+    // (name/version); `isV2Context` gates on its presence.
+    app: { name: 'opencode', version: '2.7.0' },
     options: config === null ? {} : { config },
     // The v2 core's permission surface, allow-by-default. Instrumented: the
     // supervisor's gate must never consult it (design D5).

@@ -776,7 +776,8 @@ function emptySessionState(): SessionState {
  * agent-console report storage (see `sessionState.get`), so the
  * degradation reaches the engineer through the memo and the console, not
  * the log alone. Empty on v1 hosts (nothing records into it) and on a
- * clean v2 load; reset at each `setup` entry and cleared at unload (the
+ * clean v2 load; reset at each verified-v2 `setup` entry (FR-134: a
+ * v1 `setup()` no-ops before this line) and cleared at unload (the
  * returned cleanup) so the registry never outlives its load — a reload
  * that registers everything never reseeds stale notices, and a session
  * born after the load never sees notices it cannot belong to.
@@ -790,12 +791,14 @@ const v2DegradationRecords: AgentReport[] = [];
 /**
  * Host runtime marker (FR-124, review round 2): `server()` marks v1,
  * `setup()` marks v2 — one module instance serves one host process.
- * `setup()` MUST assign it AFTER its delegated `startV2Server` call:
- * that call runs `server()`, whose first statement resets the marker
- * to 'v1' (fix-loop iteration 3 caught the clobber; the v2-wording
- * test drives the real entry order). Shared log wording reads the
- * marker so v2 stops promising a v1-style host-model retry that can
- * never succeed there (`config.get` always rejects on v2).
+ * `setup()` marks v2 only on a host verified as v2 (FR-134): its v1
+ * no-op path touches nothing. The marker MUST be assigned AFTER
+ * `setup()`'s delegated `startV2Server` call: that call runs
+ * `server()`, whose first statement resets the marker to 'v1'
+ * (fix-loop iteration 3 caught the clobber; the v2-wording test
+ * drives the real entry order). Shared log wording reads the marker
+ * so v2 stops promising a v1-style host-model retry that can never
+ * succeed there (`config.get` always rejects on v2).
  */
 let hostRuntime: 'v1' | 'v2' = 'v1';
 
@@ -5848,6 +5851,42 @@ async function disposeV2Load(load: V2Load, hooks: Hooks): Promise<void> {
 }
 
 /**
+ * Whether `setup(ctx)` is running on a real OpenCode v2 host (FR-134,
+ * design Decision 1): `ctx` is a non-null object, `ctx.location` is a
+ * non-null object whose `directory` is a string, and `ctx.app` is
+ * present. The two identity legs were probed on the real hosts: the
+ * 2.7.0 setup ctx carries both (and no `client` — the facade exists
+ * because v2 exposes no v1-style client, so `client` cannot gate),
+ * while the 1.19.0 terminal ctx carries neither, which is what
+ * distinguishes it. The registration domains (`ctx.event.subscribe`,
+ * `ctx.tool.hook`, `ctx.tool.transform`, `ctx.session.hook`)
+ * deliberately stay outside the gate: on a verified host a missing or
+ * throwing domain is a per-wire failure handled by the FR-124
+ * boundaries, so FR-136 reporting is preserved. The reads are
+ * exception-safe — a throwing getter, null, or primitive reads as
+ * not-v2, so no exception escapes `setup()` on the unverified path.
+ * Pure.
+ *
+ * @param ctx The value a host passed to `setup()` — any shape.
+ * @returns True only when the v2 identity domains are well-formed.
+ */
+export function isV2Context(ctx: unknown): boolean {
+  try {
+    if (!isObjectLike(ctx)) {
+      return false;
+    }
+    const location = ctx.location;
+    if (!isObjectLike(location) || typeof location.directory !== 'string') {
+      return false;
+    }
+    const app = ctx.app;
+    return app !== undefined && app !== null;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * OpenCode v2 entry (FR-124, design D1): the v2 host calls `setup(ctx)`
  * instead of `server()`. The adapter builds a v1-shaped `PluginInput`
  * facade over the `ctx` domains, reuses `server()` unchanged, and maps
@@ -5860,6 +5899,14 @@ async function disposeV2Load(load: V2Load, hooks: Hooks): Promise<void> {
  * the event pump, disposes every retained registration, and runs the v1
  * `dispose` hook. Per FR-132 (design D4), per-session data rides
  * session events — never `ctx.location`, which is per-plugin instance.
+ *
+ * FR-134 (design Decision 1): before any of that runs, the host is
+ * verified (see `isV2Context`). A caller that is not a real v2 host
+ * gets an immediate no-op — the v1 terminal app calls `setup()` too,
+ * with a ctx carrying neither `location` nor `app`, and wiring that
+ * as v2 logged false 'v2 adapter:' failures over a working v1 load
+ * (FR-133). Not-v2 means: no ctx domain is wired, nothing is logged,
+ * `hostRuntime` is untouched, and no degradation record is created.
  *
  * Error boundaries (FR-124, task 2.5): every registration is wrapped so
  * a wiring failure never interrupts the supervised session. A
@@ -5878,6 +5925,17 @@ async function disposeV2Load(load: V2Load, hooks: Hooks): Promise<void> {
  * session either.
  */
 const setup = async (ctx: Plugin.Context): Promise<Plugin.Cleanup> => {
+  // FR-134 (design Decision 1): verify the host before touching any
+  // state — a v1 host calls `setup()` too, and its ctx fails the v2
+  // identity checks. Not-v2 is an immediate no-op: no `ctx` domain is
+  // wired, no log is written, the degradation registry stays as it
+  // was, and `hostRuntime` keeps its current value. The registration
+  // domains stay outside the gate (see `isV2Context`): a verified
+  // host with a missing or throwing domain must still wire the rest
+  // and report under FR-136, never no-op.
+  if (!isV2Context(ctx)) {
+    return async () => {};
+  }
   // Per-load degradation state (FR-124): reset first, so a reload that
   // registers everything never reseeds a previous load's notices.
   v2DegradationRecords.length = 0;
